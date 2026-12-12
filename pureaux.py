@@ -32,7 +32,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 APP_NAME = "PureAux"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PureAux")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 REC_DIR = os.path.join(os.path.expanduser("~"), "Documents", "PureAux - nagrania")
@@ -210,6 +210,8 @@ class Denoiser:
         tonal = np.zeros(self.nb, bool)
         tonal[[i for i in data.get("tonal", []) if 0 <= i < self.nb]] = True
         self._set_profile(prof, tonal, data.get("k_ref"))
+        # ostatnio zmierzony poziom szumu - po restarcie filtr dziala od razu jak przed zamknieciem
+        self.logk = float(np.clip(data.get("logk", 0.0), np.log(0.01), np.log(100.0)))
         return True
 
     def export_profile(self):
@@ -221,6 +223,7 @@ class Denoiser:
             "profile": [float(v) for v in self.profile],
             "tonal": [int(i) for i in np.nonzero(self.tonal)[0]],
             "k_ref": self.k_ref,
+            "logk": float(self.logk),
         }
 
     def clear_profile(self):
@@ -917,6 +920,7 @@ class App:
         self._learning = False
         self._last_health = time.time()
         self._last_sys_check = time.time()
+        self._last_level_save = time.time()
         self._want_running = False
         self._meter = [-90.0, -90.0]
         self._spec_cache = None
@@ -1656,6 +1660,14 @@ class App:
                 st += f"  •  {tr('błąd')}: {e.error}"
                 role = "danger"
             self.set_text(self.lbl_status, st, role)
+
+        # co 30 s zapamietaj aktualny poziom szumu (gdy wyraznie sie zmienil)
+        if e.running and dn is not None and now - self._last_level_save > 30:
+            self._last_level_save = now
+            ps = e.profile_store
+            if dn.profile is not None and ps and abs(ps.get("logk", 0.0) - dn.logk) > 0.06:
+                ps["logk"] = float(dn.logk)
+                self.schedule_save()
 
         # auto-wznowienie po odlaczeniu urzadzenia
         if self._want_running and now - self._last_health > 3:
