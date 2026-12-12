@@ -32,7 +32,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 APP_NAME = "PureAux"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PureAux")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 REC_DIR = os.path.join(os.path.expanduser("~"), "Documents", "PureAux - nagrania")
@@ -41,7 +41,8 @@ NFFT = 1024
 HOP = 256          # 75% zakladki - gladszy dzwiek
 LEARN_SECONDS = 10.0
 LEARN_CHOICES = ["5 s", "10 s", "20 s", "30 s", "60 s"]
-DN_PARAMS = ("enabled", "strength", "floor_db", "adaptive", "notch", "highpass", "gate")
+DN_PARAMS = ("enabled", "denoise", "strength", "floor_db", "adaptive", "notch", "highpass",
+             "gate_on", "gate_thr", "gate_range", "gate_hold", "gate_release")
 LATENCY_MODES = {"Niskie": 1.5, "Normalne": 3.0, "Bezpieczne": 6.0}  # w blokach po 512 probek
 DD_ALPHA = 0.98    # wygladzanie estymatora decision-directed (mniej "metalicznego" szumu)
 
@@ -97,8 +98,23 @@ class Denoiser:
         self.adaptive = True
         self.notch = True
         self.highpass = True
-        self.gate = True
-        self.gate_g = 1.0
+        self.denoise = False      # redukcja szumu z profilem (widmowa)
+        # bramka szumow (czasowa, z wyprzedzeniem)
+        self.gate_on = True
+        self.gate_thr = -50.0     # dBFS
+        self.gate_range = 40.0    # dB wyciszenia, gdy zamknieta
+        self.gate_hold = 120.0    # ms
+        self.gate_release = 250.0 # ms
+        self.g_lookahead = (self.n - self.hop) // self.hop   # opoznienie STFT w blokach
+        self.g_queue = collections.deque([0.0] * (self.g_lookahead + 1), maxlen=self.g_lookahead + 1)
+        self.g_open = False
+        self.g_hold_left = 0
+        self.g_gain = 1.0
+        self.g_applied = 1.0
+        self.gate_lvl = -120.0
+        self.gate_measure_left = 0
+        self.gate_lvls = []
+        self.gate_auto = None
         self.band = (self.freqs > 150) & (self.freqs < 15000)
 
         # filtr gornoprzepustowy 40 Hz (dudnienie / DC)
@@ -170,7 +186,7 @@ class Denoiser:
             k = 4
             c = np.cumsum(F, axis=0)
             Fs = (c[k:] - c[:-k]) / k
-            prof = np.maximum(F.mean(axis=0), 1.25 * np.percentile(Fs, 99, axis=0))
+            prof = np.maximum(F.mean(axis=0), np.percentile(Fs, 97, axis=0))
         else:
             # zwykly tryb: odrzucamy 10% najglosniejszych ramek (stuki, trzaski)
             e = F.sum(axis=1)
@@ -276,25 +292,53 @@ class Denoiser:
         Gs = G.copy()
         Gs[1:-1] = 0.25 * G[:-2] + 0.5 * G[1:-1] + 0.25 * G[2:]
         self.prev_snr = Gs * Gs * gamma
-        G = Gs
-        if self.notch and self.profile is not None:
-            G = G.copy()
-            G[self.tonal] = floor * 0.3
-        return G.astype(np.float32)
+        return Gs.astype(np.float32)
 
-    def _gate(self, P, N, G):
-        """Bramka ciszy: gdy po filtrze zostaje tylko resztka szumu (nic nie gra), wycisza ja calkiem.
-        Otwiera sie szybko (~10 ms), zamyka powoli (~200 ms), wiec nie ucina dzwieku gry."""
-        b = self.band
-        floor = 10 ** (-self.floor_db / 20.0)
-        e_out = float((P[b] * G[b] * G[b]).sum())
-        e_ref = float(N[b].sum()) * floor * floor + 1e-20
-        r_db = 10 * np.log10(e_out / e_ref + 1e-12)
-        t = min(1.0, max(0.0, (r_db - 3.0) / 5.0))
-        target = 0.1 + 0.9 * t                      # zamknieta = -20 dB
-        coef = 1.0 if target > self.gate_g else 0.03  # otwiera natychmiast, zamyka ~200 ms
-        self.gate_g += coef * (target - self.gate_g)
-        return np.float32(self.gate_g)
+    # ---- bramka szumow
+    def gate_start_measure(self, seconds=2.0):
+        self.gate_lvls = []
+        self.gate_auto = None
+        self.gate_measure_left = int(seconds * self.sr / self.hop)
+
+    def _gate_detect(self, x):
+        """Poziom wejscia (RMS bloku ~5 ms) -> decyzja otwarta/zamknieta z histereza i przytrzymaniem."""
+        lvl = 10 * np.log10(float(np.mean(x.astype(np.float64) ** 2)) + 1e-12)
+        self.gate_lvl = lvl
+        if self.gate_measure_left > 0:
+            self.gate_lvls.append(lvl)
+            self.gate_measure_left -= 1
+            if self.gate_measure_left == 0 and self.gate_lvls:
+                # prog: tuz nad najglosniejszymi momentami samego szumu
+                self.gate_auto = float(min(-10.0, np.percentile(self.gate_lvls, 99) + 6.0))
+        hold = int(self.gate_hold / 1000.0 * self.sr / self.hop)
+        if lvl > self.gate_thr:
+            self.g_open = True
+            self.g_hold_left = hold
+        elif lvl < self.gate_thr - 3.0:      # histereza 3 dB
+            if self.g_hold_left > 0:
+                self.g_hold_left -= 1
+            else:
+                self.g_open = False
+        floor = 10 ** (-self.gate_range / 20.0)
+        target = 1.0 if self.g_open else floor
+        if target > self.g_gain:
+            self.g_gain = target
+        else:
+            rel = max(5.0, self.gate_release) / 1000.0
+            self.g_gain += (target - self.g_gain) * (1.0 - np.exp(-self.hop / (self.sr * rel)))
+        self.g_queue.append(self.g_gain)
+
+    def _gate_apply(self, out):
+        # wyjscie STFT jest opoznione o g_lookahead blokow -> bramka "widzi przyszlosc"
+        # i otwiera sie zanim dzwiek gry do niej dojdzie (nie ucina poczatkow).
+        g = max(self.g_queue)
+        ramp = np.linspace(self.g_applied, g, len(out), dtype=np.float32)
+        self.g_applied = g
+        return out * ramp[:, None]
+
+    @property
+    def gate_is_open(self):
+        return self.g_applied > 0.5
 
     def _process_hop(self, x):
         self.in_buf[:-self.hop] = self.in_buf[self.hop:]
@@ -313,27 +357,37 @@ class Denoiser:
                 self.learn_status = "pending"
         self._update_k()
 
+        self._gate_detect(x)
         N = self.noise_estimate()
-        if self.enabled and N is not None:
+        G = None
+        if self.enabled and self.denoise and N is not None:
             G = self._gain(P, N)
-            if self.gate:
-                G = G * self._gate(P, N, G)
+        else:
+            self.prev_snr = None
+        if self.enabled and self.notch and self.profile is not None and self.tonal.any():
+            if G is None:
+                G = np.ones(self.nb, np.float32)
+            G = G.copy()
+            G[self.tonal] = min(10 ** (-self.floor_db / 20.0), 0.1) * 0.3
+        if G is not None:
             X *= G[:, None]
         else:
             G = np.ones(self.nb, np.float32)
-            self.prev_snr = None
-            self.gate_g = 1.0
-        self.disp = (P, N, G)
+        self.disp = (P, N if self.denoise else None, G)
 
         y = np.fft.irfft(X, n=self.n, axis=0).astype(np.float32) * (self.win2 * self.ola_gain)
         self.ola += y
         out = self.ola[:self.hop].copy()
         self.ola[:-self.hop] = self.ola[self.hop:]
         self.ola[-self.hop:] = 0
+        if self.enabled and self.gate_on:
+            out = self._gate_apply(out)
+        else:
+            self.g_applied = 1.0
         return out
 
     def process(self, x):
-        if self.highpass:
+        if self.highpass and self.enabled:
             x, self.zi = sosfilt(self.sos, x, axis=0, zi=self.zi)
             x = x.astype(np.float32)
         if len(self.pending):
@@ -428,8 +482,9 @@ class Recorder:
 # --------------------------------------------------------------------------- silnik audio
 class Engine:
     def __init__(self):
-        self.params = dict(enabled=True, strength=1.5, floor_db=25.0, adaptive=True,
-                           notch=True, highpass=True, gate=True, volume_pct=100.0)
+        self.params = dict(enabled=True, strength=1.0, floor_db=15.0, adaptive=True,
+                           notch=True, highpass=True, denoise=False, gate_on=True, gate_thr=-50.0,
+                           gate_range=40.0, gate_hold=120.0, gate_release=250.0, volume_pct=100.0)
         self.latency_blocks = LATENCY_MODES["Normalne"]
         self.profile_store = None
         self.dn = None
@@ -697,6 +752,34 @@ EN = {
     "Fioletowy": "Purple", "Różowy": "Pink", "Domyślny": "Default", "Grafit": "Graphite",
     "Czarno-biały": "Black & white",
     "Niskie": "Low", "Normalne": "Normal", "Bezpieczne": "Safe",
+    "Bramka szumów": "Noise gate",
+    "Wycina dźwięk tylko w ciszy – nie rusza dźwięku gry. Bez nauki.":
+        "Cuts sound only in silence – game sound stays untouched. No learning.",
+    "Bramka włączona": "Gate on",
+    "Pasek = poziom wejścia, linia = próg. Kliknij albo przeciągnij, żeby ustawić próg.":
+        "Bar = input level, line = threshold. Click or drag to set the threshold.",
+    "Ustaw próg automatycznie": "Set threshold automatically",
+    "(2 s ciszy w konsoli)": "(2 s of silence on the console)",
+    "Próg": "Threshold",
+    "Poniżej progu = cisza i dźwięk jest wycinany. Ustaw tuż nad szumem.":
+        "Below the threshold = silence, the sound is cut. Set it just above the noise.",
+    "Wyciszenie": "Reduction",
+    "całkowite": "full",
+    "Przytrzymanie": "Hold",
+    "Zamykanie": "Release",
+    "Dłużej = łagodniejsze wyciszanie końcówek dźwięku.": "Longer = softer fade-out of sound tails.",
+    "Redukcja szumu (z nauką)": "Noise reduction (learned)",
+    "Usuwa stały syk także w trakcie gry. Mocne ustawienia mogą stłumić dźwięk gry.":
+        "Removes steady hiss even while the game plays. Strong settings can muffle game sound.",
+    "Redukcja szumu włączona": "Noise reduction on",
+    "Wycinaj piski (po nauce szumu)": "Remove whine (after learning noise)",
+    "Filtry włączone": "Filters on",
+    "Mierzę szum… zostaw konsolę w ciszy": "Measuring noise… keep the console silent",
+    "Próg ustawiony: {} dB": "Threshold set: {} dB",
+    "bramka czeka na Start": "gate waits for Start",
+    "bramka wyłączona": "gate off",
+    "●  otwarta – gra": "●  open – playing",
+    "●  zamknięta – cisza": "●  closed – silence",
 }
 LANG = "pl"
 
@@ -921,6 +1004,8 @@ class App:
         self._last_health = time.time()
         self._last_sys_check = time.time()
         self._last_level_save = time.time()
+        self._gate_measuring = False
+        self._glvl = -90.0
         self._want_running = False
         self._meter = [-90.0, -90.0]
         self._spec_cache = None
@@ -1039,6 +1124,8 @@ class App:
                indicatorbackground=[("selected", T["accent"]), ("active", T["hover"])],
                indicatorforeground=[("selected", T["accent_fg"])])
 
+        st.configure("Hdr.TCheckbutton", background=T["bg"], foreground=T["text"], font=F_BTN)
+        st.map("Hdr.TCheckbutton", background=[("active", T["bg"])])
         st.configure("Seg.Toolbutton", background=T["surface2"], foreground=T["text"], padding=(18, 9),
                      bordercolor=T["border"], lightcolor=T["surface2"], darkcolor=T["surface2"],
                      font=F_BTN, relief="flat", anchor="center")
@@ -1078,6 +1165,7 @@ class App:
         if self.icon_lbl is not None:
             self.icon_lbl.configure(bg=T["bg"])
         self.meter.configure(bg=T["surface"])
+        self.gmeter.configure(bg=T["surface"])
         self.spec.configure(bg=T["spec_bg"], highlightbackground=T["border"])
         for dot, key in self.legend_dots:
             dot.configure(bg=T["surface"], fg=T[key])
@@ -1177,6 +1265,9 @@ class App:
         ttk.Label(tt, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
         ttk.Label(tt, text=tr("Czysty dźwięk z AUX – filtr szumów i pisków"), style="Sub.TLabel").pack(anchor="w")
         ttk.Button(hdr, text=tr("Wygląd"), command=self.open_settings).pack(side="right")
+        self.var_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(hdr, text=tr("Filtry włączone"), variable=self.var_enabled, style="Hdr.TCheckbutton",
+                        command=self.apply_params).pack(side="right", padx=(0, 16))
         self.lbl_status = ttk.Label(hdr, text="", style="Pill.TLabel", wraplength=int(460 * self.scale))
         self.lbl_status.pack(side="right", padx=(0, 12))
 
@@ -1185,7 +1276,7 @@ class App:
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1, uniform="col")
         body.columnconfigure(1, weight=1, uniform="col")
-        body.rowconfigure(2, weight=1)
+        body.rowconfigure(0, weight=1)
         left = ttk.Frame(body)
         left.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=(0, 8))
         right = ttk.Frame(body)
@@ -1221,8 +1312,8 @@ class App:
         # --- odsluch i nagrywanie
         p = self._card(left, tr("Odsłuch i nagrywanie"), tr("Głośność działa za filtrem – nie zmienia jego pracy."))
         p.pack(fill="x")
-        self.var_strength = tk.DoubleVar(value=1.5)
-        self.var_floor = tk.DoubleVar(value=25.0)
+        self.var_strength = tk.DoubleVar(value=1.0)
+        self.var_floor = tk.DoubleVar(value=15.0)
         self.var_volume = tk.DoubleVar(value=100.0)
         self._sl = [self._slider(p, 2, tr("Głośność odsłuchu"), self.var_volume, 0.0, 400.0,
                                  lambda v: f"{round(v / 5) * 5:.0f}%", self.apply_params,
@@ -1240,11 +1331,57 @@ class App:
         self.lbl_rec = ttk.Label(p, text="", style="Hint.TLabel")
         self.lbl_rec.grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-        # --- filtr
-        p = self._card(right, tr("Filtr szumów"), tr("Wycisz konsolę i naucz program, jak brzmi sam szum."))
+        # --- bramka szumow
+        p = self._card(right, tr("Bramka szumów"),
+                       tr("Wycina dźwięk tylko w ciszy – nie rusza dźwięku gry. Bez nauki."))
+        p.pack(fill="x", pady=(0, 16))
+        gtop = ttk.Frame(p, style="Inner.TFrame")
+        gtop.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.var_gate_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(gtop, text=tr("Bramka włączona"), variable=self.var_gate_on,
+                        command=self.apply_params).pack(side="left")
+        self.lbl_gate = ttk.Label(gtop, text="", style="Card.TLabel")
+        self.lbl_gate.pack(side="right")
+        self.gmeter = tk.Canvas(p, height=int(30 * self.scale), highlightthickness=0, bd=0, cursor="sb_h_double_arrow")
+        self.gmeter.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 2))
+        self.gmeter.bind("<Button-1>", self._gmeter_click)
+        self.gmeter.bind("<B1-Motion>", self._gmeter_click)
+        ttk.Label(p, text=tr("Pasek = poziom wejścia, linia = próg. Kliknij albo przeciągnij, żeby ustawić próg."),
+                  style="Hint.TLabel").grid(row=4, column=0, columnspan=3, sticky="w")
+        arow = ttk.Frame(p, style="Inner.TFrame")
+        arow.grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.btn_gauto = ttk.Button(arow, text=tr("Ustaw próg automatycznie"), command=self.gate_auto)
+        self.btn_gauto.pack(side="left")
+        self.lbl_gauto = ttk.Label(arow, text=tr("(2 s ciszy w konsoli)"), style="Hint.TLabel")
+        self.lbl_gauto.pack(side="left", padx=10)
+        self.var_gthr = tk.DoubleVar(value=-50.0)
+        self.var_grange = tk.DoubleVar(value=40.0)
+        self.var_ghold = tk.DoubleVar(value=120.0)
+        self.var_grel = tk.DoubleVar(value=250.0)
+        self._sl_gthr = self._slider(p, 6, tr("Próg"), self.var_gthr, -90.0, -10.0, lambda v: f"{v:.0f} dB",
+                                     self.apply_params, tr("Poniżej progu = cisza i dźwięk jest wycinany. Ustaw tuż nad szumem."))
+        self._sl += [
+            self._sl_gthr,
+            self._slider(p, 9, tr("Wyciszenie"), self.var_grange, 6.0, 80.0,
+                         lambda v: tr("całkowite") if v >= 79.5 else f"{v:.0f} dB", self.apply_params),
+            self._slider(p, 11, tr("Przytrzymanie"), self.var_ghold, 0.0, 1000.0, lambda v: f"{v:.0f} ms",
+                         self.apply_params),
+            self._slider(p, 13, tr("Zamykanie"), self.var_grel, 20.0, 2000.0, lambda v: f"{v:.0f} ms",
+                         self.apply_params),
+        ]
+
+        # --- redukcja szumu (z nauka)
+        p = self._card(right, tr("Redukcja szumu (z nauką)"),
+                       tr("Usuwa stały syk także w trakcie gry. Mocne ustawienia mogą stłumić dźwięk gry."))
         p.pack(fill="both", expand=True)
-        top = ttk.Frame(p, style="Inner.TFrame")
-        top.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.var_denoise = tk.BooleanVar(value=False)
+        ttk.Checkbutton(p, text=tr("Redukcja szumu włączona"), variable=self.var_denoise,
+                        command=self._denoise_toggled).grid(row=2, column=0, columnspan=3, sticky="w")
+        self.dn_body = body2 = ttk.Frame(p, style="Inner.TFrame")
+        body2.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        body2.columnconfigure(0, weight=1)
+        top = ttk.Frame(body2, style="Inner.TFrame")
+        top.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         brow = ttk.Frame(top, style="Inner.TFrame")
         brow.pack(fill="x")
         self.btn_learn = ttk.Button(brow, text=tr("Naucz się szumu"), style="Accent.TButton", command=self.learn)
@@ -1255,44 +1392,39 @@ class App:
         self.cb_learn.set(self.cfg.get("learn_time", "10 s"))
         self.cb_learn.pack(side="left")
         self.cb_learn.bind("<<ComboboxSelected>>", lambda e: self.schedule_save())
-        self.var_bursts = tk.BooleanVar(value=self.cfg.get("learn_bursts", True))
+        self.var_bursts = tk.BooleanVar(value=self.cfg.get("learn_bursts", False))
         ttk.Checkbutton(top, text=tr("Łap też zakłócenia (ruszaj myszką podczas nauki)"), variable=self.var_bursts,
                         command=self.schedule_save).pack(anchor="w", pady=(10, 0))
-        self.pb_learn = ttk.Progressbar(p, maximum=100, mode="determinate")
-        self.pb_learn.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(12, 6))
-        self.lbl_profile = ttk.Label(p, text="", style="Hint.TLabel", wraplength=440, justify="left")
-        self.lbl_profile.grid(row=4, column=0, columnspan=3, sticky="w")
+        self.pb_learn = ttk.Progressbar(body2, maximum=100, mode="determinate")
+        self.pb_learn.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(12, 6))
+        self.lbl_profile = ttk.Label(body2, text="", style="Hint.TLabel", wraplength=440, justify="left")
+        self.lbl_profile.grid(row=2, column=0, columnspan=3, sticky="w")
         p.wrap.append(self.lbl_profile)
-        self.var_enabled = tk.BooleanVar(value=True)
-        ttk.Checkbutton(p, text=tr("Filtr włączony (odznacz, żeby porównać)"), variable=self.var_enabled,
-                        command=self.apply_params).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
         self._sl += [
-            self._slider(p, 6, tr("Siła filtra"), self.var_strength, 1.0, 4.0, lambda v: f"{v:.1f}×",
-                         self.apply_params, tr("Więcej = mocniej usuwa szum, ale może zmienić brzmienie.")),
-            self._slider(p, 9, tr("Maks. wyciszenie szumu"), self.var_floor, 6.0, 45.0, lambda v: f"{v:.0f} dB",
-                         self.apply_params, tr("Mniej = naturalniej, więcej = ciszej w przerwach.")),
+            self._slider(body2, 3, tr("Siła filtra"), self.var_strength, 0.5, 3.0, lambda v: f"{v:.1f}×",
+                         self.apply_params),
+            self._slider(body2, 6, tr("Maks. wyciszenie szumu"), self.var_floor, 3.0, 40.0, lambda v: f"{v:.0f} dB",
+                         self.apply_params),
         ]
+        self.var_adapt = tk.BooleanVar(value=True)
+        ttk.Checkbutton(body2, text=tr("Dopasuj do zmian głośności"), variable=self.var_adapt,
+                        command=self.apply_params).grid(row=9, column=0, columnspan=3, sticky="w", pady=(10, 0))
         chk = ttk.Frame(p, style="Inner.TFrame")
-        chk.grid(row=12, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        chk.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
         self.var_notch = tk.BooleanVar(value=True)
         self.var_hp = tk.BooleanVar(value=True)
-        self.var_adapt = tk.BooleanVar(value=True)
-        ttk.Checkbutton(chk, text=tr("Wycinaj piski"), variable=self.var_notch, command=self.apply_params).pack(anchor="w")
         ttk.Checkbutton(chk, text=tr("Usuń dudnienie (poniżej 40 Hz)"), variable=self.var_hp,
                         command=self.apply_params).pack(anchor="w")
-        ttk.Checkbutton(chk, text=tr("Dopasuj do zmian głośności"), variable=self.var_adapt,
-                        command=self.apply_params).pack(anchor="w")
-        self.var_gate = tk.BooleanVar(value=True)
-        ttk.Checkbutton(chk, text=tr("Bramka ciszy (wycisza resztki, gdy nic nie gra)"), variable=self.var_gate,
+        ttk.Checkbutton(chk, text=tr("Wycinaj piski (po nauce szumu)"), variable=self.var_notch,
                         command=self.apply_params).pack(anchor="w")
 
         # --- podglad
-        p = self._card(body, tr("Podgląd"))
-        p.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(16, 0))
+        p = self._card(left, tr("Podgląd"))
+        p.pack(fill="both", expand=True, pady=(16, 0))
         p.rowconfigure(3, weight=1)
         self.meter = tk.Canvas(p, height=int(48 * self.scale), highlightthickness=0, bd=0)
         self.meter.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        self.spec = tk.Canvas(p, height=int(150 * self.scale), highlightthickness=1, bd=0)
+        self.spec = tk.Canvas(p, height=int(120 * self.scale), highlightthickness=1, bd=0)
         self.spec.grid(row=3, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
         lg = ttk.Frame(p, style="Inner.TFrame")
         lg.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
@@ -1320,12 +1452,18 @@ class App:
     def _load_params_from_cfg(self):
         c = self.cfg.get("params", {})
         self.var_enabled.set(c.get("enabled", True))
-        self.var_strength.set(c.get("strength", 1.5))
-        self.var_floor.set(c.get("floor_db", 25.0))
+        self.var_strength.set(min(3.0, c.get("strength", 1.0)))
+        self.var_floor.set(min(40.0, c.get("floor_db", 15.0)))
+        self.var_denoise.set(c.get("denoise", False))
+        self.var_gate_on.set(c.get("gate_on", True))
+        self.var_gthr.set(c.get("gate_thr", -50.0))
+        self.var_grange.set(c.get("gate_range", 40.0))
+        self.var_ghold.set(c.get("gate_hold", 120.0))
+        self.var_grel.set(c.get("gate_release", 250.0))
         self.var_notch.set(c.get("notch", True))
         self.var_hp.set(c.get("highpass", True))
         self.var_adapt.set(c.get("adaptive", True))
-        self.var_gate.set(c.get("gate", True))
+        self._denoise_toggled(save=False)
         if "volume_pct" in c:
             vol = c["volume_pct"]
         else:  # przeniesienie starego ustawienia w dB
@@ -1336,6 +1474,42 @@ class App:
         for f in self._sl:
             f()
         self.apply_params(save=False)
+
+    def _denoise_toggled(self, save=True):
+        if self.var_denoise.get():
+            self.dn_body.grid()
+        else:
+            self.dn_body.grid_remove()
+        if save:
+            self.apply_params()
+            self._grow_if_needed()
+
+    def _grow_if_needed(self):
+        r = self.root
+        r.update_idletasks()
+        need, have = r.winfo_reqheight(), r.winfo_height()
+        if need > have:
+            h = min(need + int(10 * self.scale), r.winfo_screenheight() - int(90 * self.scale))
+            r.geometry(f"{r.winfo_width()}x{h}")
+
+    def _gmeter_x2db(self, x):
+        w = max(10, self.gmeter.winfo_width())
+        return max(-90.0, min(-10.0, -90.0 + 80.0 * x / w))
+
+    def _gmeter_click(self, e):
+        self.var_gthr.set(round(self._gmeter_x2db(e.x)))
+        self._sl_gthr()
+        self.apply_params()
+
+    def gate_auto(self):
+        dn = self.engine.dn
+        if not self.engine.running or dn is None:
+            messagebox.showinfo(APP_NAME, tr("Najpierw kliknij Start."))
+            return
+        dn.gate_start_measure(2.0)
+        self._gate_measuring = True
+        self.btn_gauto.state(["disabled"])
+        self.set_text(self.lbl_gauto, tr("Mierzę szum… zostaw konsolę w ciszy"), "warning")
 
     def _lat_key(self):
         i = self.cb_lat.current()
@@ -1355,7 +1529,12 @@ class App:
         e.set_param("notch", bool(self.var_notch.get()))
         e.set_param("highpass", bool(self.var_hp.get()))
         e.set_param("adaptive", bool(self.var_adapt.get()))
-        e.set_param("gate", bool(self.var_gate.get()))
+        e.set_param("denoise", bool(self.var_denoise.get()))
+        e.set_param("gate_on", bool(self.var_gate_on.get()))
+        e.set_param("gate_thr", float(round(self.var_gthr.get())))
+        e.set_param("gate_range", float(round(self.var_grange.get())))
+        e.set_param("gate_hold", float(round(self.var_ghold.get() / 10) * 10))
+        e.set_param("gate_release", float(round(self.var_grel.get() / 10) * 10))
         e.set_param("volume_pct", float(round(self.var_volume.get() / 5) * 5))
         if save:
             self.schedule_save()
@@ -1661,6 +1840,16 @@ class App:
                 role = "danger"
             self.set_text(self.lbl_status, st, role)
 
+        self._draw_gmeter()
+        if self._gate_measuring and dn is not None and dn.gate_measure_left == 0:
+            self._gate_measuring = False
+            self.btn_gauto.state(["!disabled"])
+            if dn.gate_auto is not None:
+                self.var_gthr.set(round(dn.gate_auto))
+                self._sl_gthr()
+                self.apply_params()
+                self.set_text(self.lbl_gauto, tr("Próg ustawiony: {} dB").format(f"{dn.gate_auto:.0f}"), "success")
+
         # co 30 s zapamietaj aktualny poziom szumu (gdy wyraznie sie zmienil)
         if e.running and dn is not None and now - self._last_level_save > 30:
             self._last_level_save = now
@@ -1697,6 +1886,37 @@ class App:
                 c.create_rectangle(x0, y + 3 * s, x0 + (x1 - x0) * frac, y + 13 * s, fill=col, outline="")
             c.create_text(w, y + 8 * s, text=f"{db:.0f} dB" if db > -89 else "—", fill=T["text"],
                           anchor="e", font=F_SMALL)
+
+    def _draw_gmeter(self):
+        T, c, s = self.T, self.gmeter, self.scale
+        e = self.engine
+        dn = e.dn
+        w, h = max(10, c.winfo_width()), max(10, c.winfo_height())
+        lvl = dn.gate_lvl if (e.running and dn is not None) else -90.0
+        self._glvl = max(lvl, self._glvl - 2.0)
+        c.delete("all")
+        y0, y1 = 4 * s, h - 4 * s
+        c.create_rectangle(0, y0, w, y1, fill=T["surface2"], outline="")
+        frac = (max(-90.0, min(-10.0, self._glvl)) + 90.0) / 80.0
+        on = bool(self.var_gate_on.get()) and bool(self.var_enabled.get())
+        is_open = (dn is not None and dn.gate_is_open) if on else True
+        col = T["success"] if is_open else T["muted"]
+        if frac > 0:
+            c.create_rectangle(0, y0, w * frac, y1, fill=col, outline="")
+        thr = self.var_gthr.get()
+        x = (thr + 90.0) / 80.0 * w
+        c.create_line(x, 0, x, h, fill=T["accent_text"], width=max(2, int(2 * s)))
+        c.create_polygon(x - 5 * s, 0, x + 5 * s, 0, x, 6 * s, fill=T["accent_text"], outline="")
+        if not e.running:
+            txt, role = tr("bramka czeka na Start"), "muted"
+        elif not on:
+            txt, role = tr("bramka wyłączona"), "muted"
+        elif is_open:
+            txt, role = tr("●  otwarta – gra"), "success"
+        else:
+            txt, role = tr("●  zamknięta – cisza"), "muted"
+        if self.lbl_gate.cget("text") != txt or self._roles.get(self.lbl_gate) != role:
+            self.set_text(self.lbl_gate, txt, role)
 
     def _spec_geom(self, dn):
         key = (dn.sr, self.spec.winfo_width(), self.spec.winfo_height())

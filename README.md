@@ -35,9 +35,9 @@ Masz konsolę (PlayStation, Xbox, Switch…) podłączoną do komputera kablem j
 Pewnie słyszysz **syk, pisk i brzęczenie, które rośnie, gdy ruszasz myszką**. To pętla masy i zakłócenia z USB.
 **PureAux** przechwytuje dźwięk z tego wejścia, czyści go na żywo i puszcza na słuchawki albo głośniki.
 
-- 🎧 **Raz uczysz, zawsze czysto** – wyciszasz konsolę, klikasz *Naucz się szumu*, program zapamiętuje „odcisk” szumu
-- 🖱️ **Łapie zakłócenia od myszki** – podczas nauki ruszasz myszką, a PureAux potem wycina te skoki szumu
-- 🔊 **Brzmi tak samo przy każdej głośności** – filtr sam dopasowuje się, gdy zmieniasz głośność konsoli albo Windowsa
+- 🚪 **Bramka szumów** – wycina szum i trzaski tylko w ciszy, dźwięku gry nie rusza; próg ustawiasz suwakiem, przeciągnięciem na mierniku albo jednym kliknięciem *automatycznie*
+- 🎛️ **Wszystko do dostosowania** – próg, wyciszenie, przytrzymanie i zamykanie bramki; każdy filtr włączasz osobno
+- 🧠 **Redukcja szumu z nauką (opcjonalna)** – gdy chcesz usuwać syk także w trakcie gry; łapie też zakłócenia od myszki
 - 💾 **Pamięta urządzenie** – przy każdym uruchomieniu to samo wejście i wyjście, startuje od razu
 - 🪶 **Lokalnie i prywatnie** – bez kont, bez internetu, bez telemetrii; darmowy i open source
 
@@ -84,18 +84,20 @@ python pureaux.py
 
 1. **Wejście** – wybierz urządzenie, pod którym jest konsola (np. *Line In* albo *Mikrofon*), i **Odsłuch** – gdzie ma grać.
 2. Kliknij **Start**.
-3. Wycisz konsolę (pauza w menu bez muzyki), wybierz **czas nauki** (10–30 s) i kliknij **Naucz się szumu**.
-   Z włączonym *Łap też zakłócenia* w trakcie nauki **ruszaj myszką, klikaj i przewijaj**.
-4. Gotowe – profil zapisuje się na stałe i działa po każdym uruchomieniu.
+3. Wycisz konsolę na chwilę i kliknij **Ustaw próg automatycznie** w karcie *Bramka szumów* – albo przeciągnij linię
+   progu na mierniku tuż nad pasek szumu. Gdy z konsoli nic nie leci, bramka jest *zamknięta* i szum znika.
+4. *(Opcjonalnie)* Syk przeszkadza też w trakcie gry? Włącz **Redukcję szumu**, wycisz konsolę i kliknij
+   **Naucz się szumu**. Zacznij od łagodnych ustawień – mocne mogą stłumić dźwięk gry.
+5. Gotowe – wszystkie ustawienia zapisują się same i wracają po każdym uruchomieniu.
 
 ### ✨ Co potrafi
 
 | | |
 |---|---|
-| 🧠 **Redukcja szumu** | filtr Wienera z estymatorem *decision-directed* – usuwa syk bez „metalicznego”, migoczącego szumu |
+| 🚪 **Bramka szumów** | wycina dźwięk tylko w ciszy; próg, wyciszenie (do całkowitego), przytrzymanie, zamykanie; miernik na żywo z linią progu; *patrzy do przodu*, więc nie ucina początków dźwięku gry |
+| 🧠 **Redukcja szumu** *(opcjonalna)* | filtr Wienera z estymatorem *decision-directed* – usuwa syk także w trakcie gry, bez „metalicznego” szumu |
 | 🖱️ **Zakłócenia od myszki / USB** | nauka zapamiętuje też chwilowe skoki szumu; w testach zakłócenia od myszki są ściszane o ok. 47 dB |
-| 🤫 **Bramka ciszy** | gdy z konsoli nic nie gra, wycisza resztki; otwiera się natychmiast, więc nie ucina dźwięku gry |
-| 📢 **Wycinanie pisków** | sam znajduje piski (tony) w szumie i wycina je na stałe |
+| 📢 **Wycinanie pisków** | po nauce szumu sam znajduje piski (tony) i wycina je na stałe |
 | 〰️ **Dudnienie** | filtr poniżej 40 Hz na buczenie i prąd stały |
 | 📈 **Zmiany głośności** | śledzi poziom szumu na bieżąco, więc filtr brzmi tak samo po zmianie głośności |
 | 🔊 **Głośność w %** | 0–400% z szybkimi przyciskami 50 / 100 / 150 / 200 / 300%, ogranicznik przed przesterowaniem |
@@ -122,9 +124,15 @@ Ustaw **Opóźnienie bufora → Niskie**. Filtr dodaje ok. 16 ms, reszta to bufo
 Ustaw **Opóźnienie bufora → Bezpieczne**.
 </details>
 
-<details><summary>Muzyka brzmi „pod wodą”</summary>
+<details><summary>Dźwięk gry jest stłumiony / brzmi „pod wodą”</summary>
 
-Zmniejsz **Siłę filtra** albo **Maks. wyciszenie szumu** (np. 15–20 dB).
+Wyłącz **Redukcję szumu** i zostaw samą **Bramkę szumów** – ona nie rusza dźwięku, gdy gra gra.
+Jeśli chcesz redukcję, zmniejsz **Siłę filtra** i **Maks. wyciszenie szumu**.
+</details>
+
+<details><summary>Bramka ucina ciche dźwięki gry</summary>
+
+Obniż **Próg** (przeciągnij linię w lewo) albo wydłuż **Przytrzymanie** i **Zamykanie**.
 </details>
 
 <details><summary>Gdzie są ustawienia i nagrania?</summary>
@@ -140,9 +148,9 @@ Is your console (PlayStation, Xbox, Switch…) plugged into your PC with a jack 
 Then you probably hear **hiss, whine and a buzz that gets louder when you move the mouse** – a ground loop plus USB interference.
 **PureAux** captures that input, cleans it in real time and plays it on your headphones or speakers.
 
-- 🎧 **Learn once, clean forever** – mute the console, click *Learn noise*, the app remembers the noise fingerprint
-- 🖱️ **Catches mouse interference** – move the mouse while it learns and PureAux removes those noise bursts later
-- 🔊 **Sounds the same at any volume** – the filter follows volume changes on the console or in Windows
+- 🚪 **Noise gate** – cuts hiss and clicks only in silence and leaves game sound alone; set the threshold with a slider, by dragging on the meter or *automatically* in one click
+- 🎛️ **Fully adjustable** – gate threshold, reduction, hold and release; every filter can be turned on separately
+- 🧠 **Learned noise reduction (optional)** – when you want hiss removed even while the game plays; also catches mouse interference
 - 💾 **Remembers your device** – same input and output every time, starts right away
 - 🪶 **Local and private** – no accounts, no internet, no telemetry; free and open source
 
@@ -188,18 +196,20 @@ python pureaux.py
 
 1. Pick the **Input** your console is on (e.g. *Line In* or *Microphone*) and the **Monitoring** output.
 2. Click **Start**.
-3. Mute the console (pause in a menu without music), choose a **learning time** (10–30 s) and click **Learn noise**.
-   With *Also catch interference* on, **move the mouse, click and scroll** while it learns.
-4. Done – the profile is saved and used every time you start the app.
+3. Mute the console for a moment and click **Set threshold automatically** in the *Noise gate* card – or drag the
+   threshold line on the meter just above the noise bar. When nothing plays, the gate is *closed* and the noise is gone.
+4. *(Optional)* Hiss bothers you during gameplay too? Turn on **Noise reduction**, mute the console and click
+   **Learn noise**. Start gentle – strong settings can muffle game sound.
+5. Done – all settings are saved automatically and come back every time you start the app.
 
 ### ✨ What it does
 
 | | |
 |---|---|
-| 🧠 **Noise reduction** | Wiener filter with a *decision-directed* estimator – removes hiss without “metallic”, twinkling artifacts |
+| 🚪 **Noise gate** | cuts sound only in silence; threshold, reduction (up to full), hold, release; live meter with threshold line; *looks ahead*, so game sound onsets aren't cut |
+| 🧠 **Noise reduction** *(optional)* | Wiener filter with a *decision-directed* estimator – removes hiss even during gameplay, without “metallic” artifacts |
 | 🖱️ **Mouse / USB interference** | learning also captures short noise bursts; in tests mouse interference is reduced by about 47 dB |
-| 🤫 **Silence gate** | mutes leftovers when nothing is playing; opens instantly so game sound isn't cut |
-| 📢 **Whine removal** | finds tonal whine in the noise and notches it out |
+| 📢 **Whine removal** | after learning the noise, finds tonal whine and notches it out |
 | 〰️ **Rumble** | high-pass below 40 Hz for hum and DC |
 | 📈 **Volume changes** | tracks the noise level live, so the filter sounds the same after a volume change |
 | 🔊 **Volume in %** | 0–400% with 50 / 100 / 150 / 200 / 300% quick buttons and a limiter against clipping |
@@ -225,9 +235,15 @@ Set **Buffer latency → Low**. The filter adds about 16 ms; the rest is the buf
 Set **Buffer latency → Safe**.
 </details>
 
-<details><summary>Music sounds “underwater”</summary>
+<details><summary>Game sound is muffled / sounds “underwater”</summary>
 
-Lower **Filter strength** or **Max noise reduction** (e.g. 15–20 dB).
+Turn off **Noise reduction** and keep just the **Noise gate** – it doesn't touch the sound while the game plays.
+If you want reduction, lower **Filter strength** and **Max noise reduction**.
+</details>
+
+<details><summary>The gate cuts quiet game sounds</summary>
+
+Lower the **Threshold** (drag the line left) or increase **Hold** and **Release**.
 </details>
 
 <details><summary>Where are the settings and recordings?</summary>
@@ -239,13 +255,13 @@ Settings and noise profile: `%APPDATA%\PureAux\config.json`. Recordings: `Docume
 
 ## 🛠️ Jak to działa · How it works
 
-STFT (1024 / 256, sqrt-Hann) → filtr Wienera z estymatorem a-priori SNR *decision-directed* (Ephraim–Malah) →
+Bramka szumów z wyprzedzeniem (RMS 5 ms, histereza, przytrzymanie) · STFT (1024 / 256, sqrt-Hann) → filtr Wienera z estymatorem a-priori SNR *decision-directed* (Ephraim–Malah) →
 profil szumu z nauki (średnia + 99. percentyl skoków) skalowany śledzeniem minimum (*minimum statistics*) →
-wycinanie tonów → bramka ciszy → ogranicznik. Napisane w Pythonie: `numpy`, `scipy`, `sounddevice`, `tkinter`.
+wycinanie tonów → ogranicznik. Napisane w Pythonie: `numpy`, `scipy`, `sounddevice`, `tkinter`.
 
 STFT (1024 / 256, sqrt-Hann) → Wiener filter with a decision-directed a-priori SNR estimator (Ephraim–Malah) →
 learned noise profile (mean + 99th percentile of bursts) scaled by minimum-statistics tracking →
-tonal notches → silence gate → limiter. Written in Python: `numpy`, `scipy`, `sounddevice`, `tkinter`.
+tonal notches → look-ahead noise gate (5 ms RMS, hysteresis, hold) → limiter. Written in Python: `numpy`, `scipy`, `sounddevice`, `tkinter`.
 
 ## 📄 Licencja · License
 
