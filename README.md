@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot-pl.png" width="400" alt="Główne okno PureAux: wskaźniki z progiem bramki, urządzenia, głośność z przyciskiem wyciszenia, bramka szumów, usuwanie pisku">
+  <img src="docs/demo.gif" width="420" alt="PureAux na żywo: przesuwanie progu bramki zamyka bramkę, a włączenie usuwania pisku wycina szpilki w widmie">
 </p>
 
 <p align="center">
@@ -35,8 +35,11 @@ Masz konsolę (PlayStation, Xbox, Switch…) podłączoną do komputera kablem j
 Pewnie słyszysz **syk, pisk i brzęczenie**. To pętla masy i zakłócenia z USB.
 **PureAux** przechwytuje dźwięk z tego wejścia, czyści go na żywo i puszcza na słuchawki albo głośniki.
 
+<p align="center"><img src="docs/screenshot-pl.png" width="380" alt="Główne okno PureAux: wskaźniki z progiem bramki, urządzenia, głośność z przyciskiem wyciszenia, bramka szumów, usuwanie pisku"></p>
+
 - 🚪 **Bramka szumów** – w ciszy wycina szum, a dźwięku gry nie zmienia; próg ustawiasz suwakiem, przeciągnięciem linii na wskaźniku albo *automatycznie*
 - 📢 **Usuwanie pisku** – 3 sekundy ciszy i program sam znajduje piski, a potem wycina je wąskimi filtrami
+- 👀 **Widać, co robi każde ustawienie** – podgląd *przed / po filtrach* na żywo: w czasie i w częstotliwościach
 - 🔇 **Przycisk wyciszenia** – jedno kliknięcie albo klawisz **M**
 - 💾 **Pamięta wszystko** – urządzenia, głośność i filtry wracają po każdym uruchomieniu
 - 🪶 **Lokalnie i prywatnie** – bez kont, bez internetu, bez telemetrii; darmowy i open source
@@ -92,6 +95,7 @@ python pureaux.py
 | 〰️ **Usuń dudnienie** | filtr poniżej 40 Hz na buczenie i prąd stały |
 | 🔊 **Głośność w %** | 0–400%, przycisk wyciszenia (klawisz **M**), ogranicznik przed przesterowaniem |
 | 📊 **Wskaźniki L/P** | poziom na żywo z linią progu i stanem bramki (otwarta / zamknięta) |
+| 👀 **Podgląd przed / po** | *W czasie*: ostatnie 6 s – szara linia to wejście, kolorowa to to, co słyszysz, przerywana to próg. *Częstotliwości*: widmo z zaznaczonymi wyciętymi piskami. Zmieniasz ustawienie → podgląd sam przełącza się na widok, w którym widać efekt |
 | ⏺️ **Nagrywanie** | zapis dźwięku do WAV jednym kliknięciem |
 | 🎨 **Wygląd** | tryb ciemny / jasny / systemowy, 10 kolorów tęczy, kolory podstawowe albo dowolny własny |
 | 🌍 **Język** | polski / angielski / jak w systemie, bez restartu |
@@ -136,6 +140,7 @@ Then you probably hear **hiss, whine and buzzing** – a ground loop plus USB in
 
 - 🚪 **Noise gate** – cuts hiss in silence and leaves game sound untouched; set the threshold with a slider, by dragging the line on the meter or *automatically*
 - 📢 **Whine removal** – 3 seconds of silence and the app finds the whine by itself, then notches it out
+- 👀 **See what every setting does** – live *before / after filters* preview, over time and by frequency
 - 🔇 **Mute button** – one click or the **M** key
 - 💾 **Remembers everything** – devices, volume and filters come back every time you start
 - 🪶 **Local and private** – no accounts, no internet, no telemetry; free and open source
@@ -190,6 +195,7 @@ python pureaux.py
 | 〰️ **Remove rumble** | high-pass below 40 Hz for hum and DC |
 | 🔊 **Volume in %** | 0–400%, mute button (**M** key), limiter against clipping |
 | 📊 **L/R meters** | live level with the threshold line and gate state (open / closed) |
+| 👀 **Before / after preview** | *Over time*: last 6 s – gray is the input, colored is what you hear, dashed is the threshold. *Frequencies*: spectrum with removed whine marked. Change a setting → the preview switches to the view that shows its effect |
 | ⏺️ **Recording** | one-click recording to WAV |
 | 🎨 **Appearance** | dark / light / system mode, 10 rainbow colors, basic colors or any custom color |
 | 🌍 **Language** | Polish / English / system, no restart |

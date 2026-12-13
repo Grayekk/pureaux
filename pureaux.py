@@ -10,6 +10,7 @@ Tor dzwieku (wszystko w dziedzinie czasu, bez dodatkowego opoznienia):
   4. Tryb nocny      - kompresor: ciche glosniej, wybuchy ciszej (opcjonalnie).
   5. Glosnosc + wycisz + limiter.
 """
+import collections
 import datetime
 import json
 import os
@@ -28,7 +29,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 APP_NAME = "PureAux"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PureAux")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 REC_DIR = os.path.join(os.path.expanduser("~"), "Documents", "PureAux - nagrania")
@@ -39,6 +40,7 @@ METER_MIN = -80.0               # skala wskaznikow i progu bramki (dBFS)
 THR_MIN, THR_MAX = -80.0, -10.0
 WHINE_SECONDS = 3.0
 GATE_FULL = 80.0                # "wyciszenie" >= tej wartosci = calkowite
+SCOPE_N = 4096                  # probek do podgladu widma
 
 
 # --------------------------------------------------------------------------- config
@@ -332,6 +334,10 @@ class Engine:
         self.sr = 0
         self.outch = 2
         self.recorder = None
+        self.hist = collections.deque(maxlen=1400)     # (szczyt wejscia, szczyt wyjscia) na blok
+        self.scope_in = np.zeros(SCOPE_N, np.float32)  # ostatnie probki do podgladu widma
+        self.scope_out = np.zeros(SCOPE_N, np.float32)
+        self.scope_pos = 0
         self.reset_stats()
 
     def reset_stats(self):
@@ -357,6 +363,9 @@ class Engine:
     def start(self, in_idx, out_idx):
         self.stop()
         self.reset_stats()
+        self.hist.clear()
+        self.scope_in[:] = 0
+        self.scope_out[:] = 0
         din = sd.query_devices(in_idx)
         wasapi_in = "WASAPI" in hostapi_name(din)
         sr = 48000 if wasapi_in else int(din["default_samplerate"])
@@ -466,6 +475,14 @@ class Engine:
             np.clip(y, -1.0, 1.0, out=y)
             if self.sout is not None:
                 self.ring.write(y)
+            # podglad: przed i po filtrach
+            self.hist.append((float(np.abs(x).max()), float(np.abs(y).max())))
+            n = min(len(y), SCOPE_N)
+            pos = self.scope_pos
+            idx = (pos + np.arange(n)) % SCOPE_N
+            self.scope_in[idx] = x[-n:].mean(axis=1)
+            self.scope_out[idx] = y[-n:].mean(axis=1)
+            self.scope_pos = (pos + n) % SCOPE_N
         except Exception as e:
             self.error = repr(e)
 
@@ -567,6 +584,13 @@ EN = {
         "Couldn't start audio:\n\n{}\n\nIn Settings turn on “Show all drivers” and pick the same device with a different driver.",
     "Urządzenie się rozłączyło – wznawiam…": "Device disconnected – reconnecting…",
     "Brak wejścia": "No input",
+    "W czasie": "Over time",
+    "Częstotliwości": "Frequencies",
+    "po filtrach": "after filters",
+    "przed": "before",
+    "próg {} dB": "threshold {} dB",
+    "ostatnie 6 s": "last 6 s",
+    "Kliknij Start, żeby zobaczyć podgląd dźwięku": "Click Start to see the sound preview",
     # okno ustawien
     "Wygląd": "Appearance",
     "Tryb": "Mode",
@@ -706,6 +730,10 @@ def build_theme(mode, accent):
     T["chip_text"] = ensure_contrast(acc, T["accent_soft"])
     T["danger_fg"] = readable_on(T["danger"])
     T["meter_off"] = _mix(T["muted"], T["surface2"], 0.35)
+    T["accent_text2"] = ensure_contrast(acc, T["surface2"], 3.0)
+    T["viz_fill"] = _mix(T["surface2"], acc, 0.30)
+    T["viz_in"] = _mix(T["surface2"], T["muted"], 0.75)
+    T["grid"] = _mix(T["surface2"], T["muted"], 0.18)
     return T
 
 
@@ -1092,6 +1120,18 @@ class App:
         self.area.canvas.configure(bg=T["bg"])
         self.meter.configure(bg=T["surface2"])
         self.lvl_card.configure(bg=T["surface2"], highlightbackground=T["border"])
+        self.viz_bar.configure(bg=T["surface2"])
+        self.viz.configure(bg=T["surface2"])
+        for d, l, key in self.legend:
+            d.configure(bg=T["surface2"], fg=T["accent_text2"] if key == "out" else T["muted"])
+            l.configure(bg=T["surface2"], fg=T["muted"])
+        st.configure("SegS.Toolbutton", background=T["track"], foreground=T["muted"], padding=(10, 4),
+                     bordercolor=T["track"], lightcolor=T["track"], darkcolor=T["track"], font=F_PILL,
+                     relief="flat", anchor="center")
+        st.map("SegS.Toolbutton", background=[("selected", T["surface"]), ("active", T["hover"])],
+               foreground=[("selected", T["text"])],
+               lightcolor=[("selected", T["surface"])], darkcolor=[("selected", T["surface"])],
+               bordercolor=[("selected", T["border"])])
         self._style_pill()
         for w in list(self._roles):
             try:
@@ -1206,7 +1246,25 @@ class App:
         self.lvl_card = tk.Frame(body, bd=0, highlightthickness=1)
         self.lvl_card.pack(fill="x", pady=(0, 12))
         self.meter = tk.Canvas(self.lvl_card, height=int(86 * s), highlightthickness=0, bd=0, cursor="sb_h_double_arrow")
-        self.meter.pack(fill="x", padx=14, pady=(12, 10))
+        self.meter.pack(fill="x", padx=14, pady=(12, 4))
+        vb = tk.Frame(self.lvl_card, bd=0)
+        vb.pack(fill="x", padx=14, pady=(4, 6))
+        self.viz_bar = vb
+        self.var_view = tk.StringVar(value="time")
+        for val, text in (("time", tr("W czasie")), ("freq", tr("Częstotliwości"))):
+            ttk.Radiobutton(vb, text=text, value=val, variable=self.var_view, style="SegS.Toolbutton",
+                            command=lambda: setattr(self, "_viz_cache", None)).pack(side="left", padx=(0, 4))
+        self.legend = []
+        for key, text in (("out", tr("po filtrach")), ("in", tr("przed"))):
+            l = tk.Label(vb, text=text, font=F_TINY, bd=0)
+            l.pack(side="right", padx=(4, 0))
+            d = tk.Label(vb, text="●", font=F_SMALL, bd=0)
+            d.pack(side="right", padx=(10, 0))
+            self.legend.append((d, l, key))
+        self.viz = tk.Canvas(self.lvl_card, height=int(128 * s), highlightthickness=0, bd=0)
+        self.viz.pack(fill="x", padx=14, pady=(0, 12))
+        self._viz_cache = None
+        self._spec_db = None
         self.meter.bind("<Button-1>", self._meter_press)
         self.meter.bind("<B1-Motion>", self._meter_drag)
         self.meter.bind("<ButtonRelease-1>", lambda e: setattr(self, "_drag_thr", False))
@@ -1234,7 +1292,7 @@ class App:
         self.btn_mute.pack(side="left", padx=(0, 12))
         self.var_volume = tk.DoubleVar(value=100.0)
         ttk.Scale(vr, from_=0.0, to=400.0, variable=self.var_volume, orient="horizontal",
-                  command=lambda _=None: self._on_volume()).pack(side="left", fill="x", expand=True)
+                  command=lambda _=None: (self._set_view("time"), self._on_volume())).pack(side="left", fill="x", expand=True)
         self.lbl_mute_tip = ttk.Label(p, text="", style="Hint.TLabel")
         self.lbl_mute_tip.grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
@@ -1242,13 +1300,13 @@ class App:
         p = self._card(body)
         self.var_gate_on = tk.BooleanVar(value=True)
         self._switch_row(p, 0, "gate", tr("Bramka szumów"), tr("Wycisza szum, gdy w grze jest cicho"),
-                         self.var_gate_on, self.apply_params)
+                         self.var_gate_on, self._cmd("time"))
         self.var_gthr = tk.DoubleVar(value=-45.0)
         self.var_ghold = tk.DoubleVar(value=150.0)
         self.var_grel = tk.DoubleVar(value=80.0)
         self.var_grange = tk.DoubleVar(value=GATE_FULL)
         self.sc_thr, self._ref_thr = self._slider(p, 1, tr("Próg"), self.var_gthr, THR_MIN, THR_MAX,
-                                                  lambda v: f"{round(v):.0f} dB", self.apply_params)
+                                                  lambda v: f"{round(v):.0f} dB", self._cmd("time"))
         ar = ttk.Frame(p, style="Inner.TFrame")
         ar.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self.btn_gauto = ttk.Button(ar, text=tr("Ustaw automatycznie"), command=self.gate_auto)
@@ -1262,18 +1320,18 @@ class App:
         self.adv.grid(row=5, column=0, columnspan=3, sticky="ew")
         self.adv.columnconfigure(0, weight=1)
         self.sc_hold, _ = self._slider(self.adv, 0, tr("Przytrzymanie"), self.var_ghold, 0.0, 1000.0,
-                                       lambda v: f"{round(v / 10) * 10:.0f} ms", self.apply_params)
+                                       lambda v: f"{round(v / 10) * 10:.0f} ms", self._cmd("time"))
         self.sc_rel, _ = self._slider(self.adv, 2, tr("Zamykanie"), self.var_grel, 10.0, 1000.0,
-                                      lambda v: f"{round(v / 10) * 10:.0f} ms", self.apply_params)
+                                      lambda v: f"{round(v / 10) * 10:.0f} ms", self._cmd("time"))
         self.sc_range, _ = self._slider(self.adv, 4, tr("Wyciszenie"), self.var_grange, 6.0, GATE_FULL,
                                         lambda v: tr("całkowite") if v >= GATE_FULL - 0.5 else f"−{v:.0f} dB",
-                                        self.apply_params)
+                                        self._cmd("time"))
         self._show_adv(self._adv_open)
 
         self._sep(p, 6)
         self.var_notch = tk.BooleanVar(value=True)
         self._switch_row(p, 7, "whine", tr("Usuwanie pisku"), tr("Wycina stałe tony z nagrywarki"),
-                         self.var_notch, self.apply_params)
+                         self.var_notch, self._cmd("freq"))
         self.chips = ttk.Frame(p, style="Inner.TFrame")
         self.chips.grid(row=8, column=0, columnspan=3, sticky="w", pady=(12, 0))
         wr = ttk.Frame(p, style="Inner.TFrame")
@@ -1288,11 +1346,11 @@ class App:
         self._sep(p, 11)
         self.var_night = tk.BooleanVar(value=False)
         self._switch_row(p, 12, "moon", tr("Tryb nocny"), tr("Ciche głośniej, wybuchy ciszej"),
-                         self.var_night, self.apply_params)
+                         self.var_night, self._cmd("time"))
         self._sep(p, 13)
         self.var_hp = tk.BooleanVar(value=False)
         self._switch_row(p, 14, "rumble", tr("Usuń dudnienie"), tr("Wycina buczenie poniżej 40 Hz"),
-                         self.var_hp, self.apply_params)
+                         self.var_hp, self._cmd("freq"))
 
         # --- start / nagrywanie
         f = ttk.Frame(body)
@@ -1340,6 +1398,18 @@ class App:
         self.apply_params(save=False)
         self._on_volume(save=False)
 
+    def _cmd(self, view):
+        """Polecenie dla kontrolki: przelacza podglad na widok, w ktorym widac efekt, i stosuje ustawienia."""
+        def f():
+            self._set_view(view)
+            self.apply_params()
+        return f
+
+    def _set_view(self, view):
+        if self.var_view.get() != view:
+            self.var_view.set(view)
+            self._viz_cache = None
+
     def apply_params(self, save=True):
         e = self.engine
         e.set_param("gate_on", bool(self.var_gate_on.get()))
@@ -1365,6 +1435,7 @@ class App:
         self._set_status()
 
     def toggle_mute(self):
+        self._set_view("time")
         self.engine.muted = not self.engine.muted
         self._sync_buttons()
         self._set_status()
@@ -1423,6 +1494,7 @@ class App:
     def _meter_drag(self, e):
         if not self.var_gate_on.get():
             return
+        self._set_view("time")
         self.var_gthr.set(self._x2db(e.x))
         self._ref_thr()
         self.apply_params()
@@ -1462,6 +1534,7 @@ class App:
         if not self.engine.running or ch is None:
             self.set_text(self.lbl_whine, tr("Najpierw musi działać dźwięk z konsoli (Start)."), "warning")
             return
+        self._set_view("freq")
         ch.start_capture(WHINE_SECONDS)
         self._whine_measuring = True
         self.btn_whine.state(["disabled"])
@@ -1492,6 +1565,7 @@ class App:
         self.save_now()
 
     def clear_whine(self):
+        self._set_view("freq")
         self.engine.set_param("notches", [])
         self._render_chips()
         self.set_text(self.lbl_whine, tr("Wyczyszczono. Kliknij „Wykryj pisk”, żeby zmierzyć ponownie."), "muted")
@@ -1741,6 +1815,7 @@ class App:
             lvl = max(0.0, min(1.0, (db - METER_MIN) / -METER_MIN))
             self._meter[k] = max(lvl, self._meter[k] - 0.02)
         self._draw_meter()
+        self._draw_viz()
 
         now = time.time()
         if self.theme_mode == "system" and now - self._last_sys_check > 2:
@@ -1833,6 +1908,94 @@ class App:
         if gate_on:
             c.create_text(w, yb, text=tr("Przeciągnij linię, aby ustawić próg"), fill=T["muted"], anchor="ne",
                           font=F_TINY)
+
+    # ------------------------------------------------------------------ podglad przed / po
+    def _draw_viz(self):
+        c, T, s = self.viz, self.T, self.scale
+        w, h = max(40, c.winfo_width()), max(40, c.winfo_height())
+        c.delete("all")
+        e = self.engine
+        if not e.running:
+            c.create_text(w / 2, h / 2, text=tr("Kliknij Start, żeby zobaczyć podgląd dźwięku"), fill=T["muted"],
+                          font=F_SMALL)
+            return
+        if self.var_view.get() == "freq":
+            self._draw_freq(c, T, s, w, h)
+        else:
+            self._draw_time(c, T, s, w, h)
+
+    def _draw_time(self, c, T, s, w, h):
+        lo = METER_MIN
+        top, bot = 4 * s, h - 4 * s
+        Y = lambda db: top + (min(0.0, max(lo, db)) / lo) * (bot - top)
+        for db in (-20, -40, -60):
+            c.create_line(0, Y(db), w, Y(db), fill=T["grid"])
+            c.create_text(w - 2, Y(db) - 1, text=f"{db}", fill=T["muted"], font=F_TINY, anchor="se")
+        data = np.array(self.engine.hist, dtype=np.float64) if self.engine.hist else np.zeros((0, 2))
+        cols = max(10, int(w / (2 * s)))
+        per = max(1, 1200 // cols)
+        n = (len(data) // per) * per
+        if n >= per:
+            d = data[len(data) - n:].reshape(-1, per, 2).max(axis=1)
+            db = 20 * np.log10(np.maximum(d, 1e-7))
+            k = len(db)
+            xs = w - (k - 1 - np.arange(k)) * (w / (1200 / per))
+            yo = [Y(v) for v in db[:, 1]]
+            yi = [Y(v) for v in db[:, 0]]
+            poly = [xs[0], bot] + [v for xy in zip(xs, yo) for v in xy] + [xs[-1], bot]
+            c.create_polygon(poly, fill=T["viz_fill"], outline="")
+            if k > 1:
+                c.create_line(*[v for xy in zip(xs, yi) for v in xy], fill=T["viz_in"], width=max(1, int(1.2 * s)))
+                c.create_line(*[v for xy in zip(xs, yo) for v in xy], fill=T["accent_text2"], width=max(2, int(2 * s)))
+        if self.var_gate_on.get():
+            y = Y(self.var_gthr.get())
+            c.create_line(0, y, w, y, fill=T["text"], dash=(6, 4), width=max(1, int(s)))
+            c.create_text(4, y - 2, text=tr("próg {} dB").format(f"{self.var_gthr.get():.0f}"), fill=T["text"],
+                          font=F_TINY, anchor="sw")
+        c.create_text(4, bot, text=tr("ostatnie 6 s"), fill=T["muted"], font=F_TINY, anchor="sw")
+
+    def _draw_freq(self, c, T, s, w, h):
+        e = self.engine
+        sr = e.sr or 48000
+        fmax = min(20000.0, sr / 2)
+        key = (w, sr)
+        if self._viz_cache is None or self._viz_cache[0] != key:
+            fr = np.geomspace(30.0, fmax, max(40, int(w / (1.5 * s))))
+            bins = np.clip(np.round(fr / sr * SCOPE_N).astype(int), 1, SCOPE_N // 2)
+            xs = (np.log(fr) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
+            win = np.hanning(SCOPE_N).astype(np.float32)
+            self._viz_cache = (key, bins, xs, win)
+            self._spec_db = None
+        _, bins, xs, win = self._viz_cache
+        ref = win.sum() / 2
+        pos = e.scope_pos
+        a_in = np.roll(e.scope_in, -pos)
+        a_out = np.roll(e.scope_out, -pos)
+        cur = np.stack([20 * np.log10(np.abs(np.fft.rfft(a * win))[bins] / ref + 1e-9) for a in (a_in, a_out)])
+        self._spec_db = cur if self._spec_db is None else 0.55 * self._spec_db + 0.45 * cur
+        lo, hi = -120.0, -10.0
+        top, bot = 4 * s, h - 14 * s
+        Y = lambda v: top + (hi - np.clip(v, lo, hi)) / (hi - lo) * (bot - top)
+        for f in (100, 1000, 10000):
+            if f < fmax:
+                x = (np.log(f) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
+                c.create_line(x, top, x, bot, fill=T["grid"])
+                c.create_text(x + 3, h - 1, text=("1 kHz" if f == 1000 else ("10 kHz" if f == 10000 else "100 Hz")),
+                              fill=T["muted"], font=F_TINY, anchor="sw")
+        yi, yo = Y(self._spec_db[0]), Y(self._spec_db[1])
+        poly = [xs[0], bot] + [v for xy in zip(xs, yo) for v in xy] + [xs[-1], bot]
+        c.create_polygon(poly, fill=T["viz_fill"], outline="")
+        c.create_line(*[v for xy in zip(xs, yi) for v in xy], fill=T["viz_in"], width=max(1, int(1.2 * s)))
+        c.create_line(*[v for xy in zip(xs, yo) for v in xy], fill=T["accent_text2"], width=max(2, int(1.6 * s)))
+        if self.var_notch.get():
+            for f in e.params["notches"]:
+                if 30 < f < fmax:
+                    x = (np.log(f) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
+                    c.create_polygon(x - 4 * s, bot + 1, x + 4 * s, bot + 1, x, bot - 5 * s, fill=T["accent_text2"],
+                                     outline="")
+        if self.var_hp.get():
+            x = (np.log(40.0) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
+            c.create_rectangle(0, top, x, bot, fill=T["grid"], outline="", stipple="gray50")
 
     def on_close(self):
         self._want_running = False
