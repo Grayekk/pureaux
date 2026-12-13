@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" width="420" alt="PureAux na żywo: przesuwanie progu bramki zamyka bramkę, a włączenie usuwania pisku wycina szpilki w widmie">
+  <img src="docs/screenshot-pl.png" width="760" alt="Główne okno PureAux: urządzenia, odsłuch z wyciszeniem, korektor i kanały, bramka szumów, usuwanie pisku, podgląd przed i po filtrach">
 </p>
 
 <p align="center">
@@ -35,12 +35,13 @@ Masz konsolę (PlayStation, Xbox, Switch…) podłączoną do komputera kablem j
 Pewnie słyszysz **syk, pisk i brzęczenie**. To pętla masy i zakłócenia z USB.
 **PureAux** przechwytuje dźwięk z tego wejścia, czyści go na żywo i puszcza na słuchawki albo głośniki.
 
-<p align="center"><img src="docs/screenshot-pl.png" width="380" alt="Główne okno PureAux: wskaźniki z progiem bramki, urządzenia, głośność z przyciskiem wyciszenia, bramka szumów, usuwanie pisku"></p>
+<p align="center"><img src="docs/demo.gif" width="380" alt="Na żywo: podniesienie progu zamyka bramkę i dźwięk po filtrach spada; włączenie usuwania pisku wycina szpilki w widmie"></p>
 
 - 🚪 **Bramka szumów** – w ciszy wycina szum, a dźwięku gry nie zmienia; próg ustawiasz suwakiem, przeciągnięciem linii na wskaźniku albo *automatycznie*
 - 📢 **Usuwanie pisku** – 3 sekundy ciszy i program sam znajduje piski, a potem wycina je wąskimi filtrami
 - 👀 **Widać, co robi każde ustawienie** – podgląd *przed / po filtrach* na żywo: w czasie i w częstotliwościach
-- 🔇 **Przycisk wyciszenia** – jedno kliknięcie albo klawisz **M**
+- 🔇 **Wyciszanie** – przycisk, klawisz **M** albo globalny skrót **Ctrl+Shift+M**, który działa też w grze
+- 🎚️ **Korektor i kanały** – bas / środek / sopran, mono albo jeden kanał, gdy dźwięk jest tylko w jednym uchu
 - 💾 **Pamięta wszystko** – urządzenia, głośność i filtry wracają po każdym uruchomieniu
 - 🪶 **Lokalnie i prywatnie** – bez kont, bez internetu, bez telemetrii; darmowy i open source
 
@@ -78,10 +79,10 @@ python pureaux.py
 
 ### 🚀 Jak zacząć
 
-1. **Wejście** – wybierz urządzenie, pod którym jest konsola (np. *Line In* albo *Mikrofon*), i **Odsłuch na** – gdzie ma grać.
+1. **Wejście** – wybierz urządzenie, pod którym jest konsola (np. *Line In* albo *Mikrofon*), i **Odsłuch** – gdzie ma grać.
 2. Kliknij **Start** (później startuje sam).
 3. Zatrzymaj grę tak, żeby było cicho (np. pauza w menu bez muzyki), i kliknij **Wykryj pisk**.
-4. W tej samej ciszy kliknij **Ustaw automatycznie** przy *Bramce szumów* – albo przeciągnij linię progu na wskaźniku
+4. W tej samej ciszy kliknij **Ustaw próg automatycznie** w karcie *Bramka szumów* – albo przeciągnij linię progu na pasku bramki
    tuż nad pasek szumu. Gdy z konsoli nic nie leci, bramka jest *zamknięta* i szum znika.
 5. Gotowe – wszystko zapisuje się samo.
 
@@ -89,11 +90,14 @@ python pureaux.py
 
 | | |
 |---|---|
-| 🚪 **Bramka szumów** | przepuszcza dźwięk tylko powyżej progu: otwiera się w 2 ms, ma histerezę 6 dB; w *Więcej ustawień* są przytrzymanie, zamykanie i siła wyciszenia (do całkowitego) |
+| 🚪 **Bramka szumów** | przepuszcza dźwięk tylko powyżej progu: otwiera się w 2 ms, ma histerezę 6 dB; próg, wyciszenie (do całkowitego), przytrzymanie, zamykanie |
+| 📈 **Próg podąża za szumem** | opcjonalnie: bramka sama śledzi poziom szumu, więc po zmianie głośności konsoli nie trzeba jej ustawiać od nowa |
 | 📢 **Usuwanie pisku** | wykrywa do 6 stałych tonów (np. 360 Hz i jego wielokrotności) i wycina je filtrami notch o szerokości ok. 40 Hz – reszta dźwięku zostaje |
 | 🌙 **Tryb nocny** | kompresor: ciche dźwięki głośniej, wybuchy ciszej |
 | 〰️ **Usuń dudnienie** | filtr poniżej 40 Hz na buczenie i prąd stały |
-| 🔊 **Głośność w %** | 0–400%, przycisk wyciszenia (klawisz **M**), ogranicznik przed przesterowaniem |
+| 🎚️ **Korektor** | bas (120 Hz), środek (1 kHz), sopran (6 kHz), ±12 dB |
+| 🎧 **Kanały** | stereo, mono, tylko lewy, tylko prawy, zamiana stron |
+| 🔊 **Głośność w %** | 0–400% z przyciskami 50–300%, wyciszanie (**M** w oknie, **Ctrl+Shift+M** wszędzie), ogranicznik przed przesterowaniem |
 | 📊 **Wskaźniki L/P** | poziom na żywo z linią progu i stanem bramki (otwarta / zamknięta) |
 | 👀 **Podgląd przed / po** | *W czasie*: ostatnie 6 s – szara linia to wejście, kolorowa to to, co słyszysz, przerywana to próg. *Częstotliwości*: widmo z zaznaczonymi wyciętymi piskami. Zmieniasz ustawienie → podgląd sam przełącza się na widok, w którym widać efekt |
 | ⏺️ **Nagrywanie** | zapis dźwięku do WAV jednym kliknięciem |
@@ -110,18 +114,23 @@ python pureaux.py
 
 <details><summary>Nic nie słychać</summary>
 
-Sprawdź, czy nie jest włączone wyciszenie (czerwony przycisk głośnika, klawisz **M**) i czy wybrane jest dobre wejście.
-Jeśli wskaźnik się rusza, a dźwięku nie ma, wybierz inne urządzenie w **Odsłuch na**.
+Sprawdź, czy nie jest włączone wyciszenie (czerwony przycisk *Wyciszone*, klawisz **M** / **Ctrl+Shift+M**) i czy wybrane jest dobre wejście.
+Jeśli wskaźnik się rusza, a dźwięku nie ma, wybierz inne urządzenie w **Odsłuch**.
 </details>
 
 <details><summary>Bramka ucina ciche dźwięki gry</summary>
 
-Przesuń **Próg** w lewo (przeciągnij linię na wskaźniku) albo w *Więcej ustawień* wydłuż **Przytrzymanie** i **Zamykanie**.
+Przesuń **Próg** w lewo (przeciągnij linię na pasku bramki) albo wydłuż **Przytrzymanie** i **Zamykanie**.
+</details>
+
+<details><summary>Słychać tylko w jednym uchu</summary>
+
+**Brzmienie i kanały → Kanały → Mono (oba uszy)**. Często wtyczka jack nie jest wciśnięta do końca albo kabel jest mono.
 </details>
 
 <details><summary>Dźwięk jest opóźniony / trzeszczy</summary>
 
-**Ustawienia → Opóźnienie bufora**: *Niskie* = mniejsze opóźnienie, *Bezpieczne* = brak trzasków na słabszym sprzęcie.
+**Urządzenia → Opóźnienie bufora**: *Niskie* = mniejsze opóźnienie, *Bezpieczne* = brak trzasków na słabszym sprzęcie.
 Filtry same nie dodają opóźnienia.
 </details>
 
@@ -138,10 +147,13 @@ Is your console (PlayStation, Xbox, Switch…) plugged into your PC with a jack 
 Then you probably hear **hiss, whine and buzzing** – a ground loop plus USB interference.
 **PureAux** captures that input, cleans it in real time and plays it on your headphones or speakers.
 
+<p align="center"><img src="docs/screenshot-en.png" width="620" alt="PureAux main window in light mode with English interface"></p>
+
 - 🚪 **Noise gate** – cuts hiss in silence and leaves game sound untouched; set the threshold with a slider, by dragging the line on the meter or *automatically*
 - 📢 **Whine removal** – 3 seconds of silence and the app finds the whine by itself, then notches it out
 - 👀 **See what every setting does** – live *before / after filters* preview, over time and by frequency
-- 🔇 **Mute button** – one click or the **M** key
+- 🔇 **Mute** – a button, the **M** key or the global **Ctrl+Shift+M** shortcut that works in games too
+- 🎚️ **Equalizer and channels** – bass / mid / treble, mono or a single channel when you hear the console in one ear only
 - 💾 **Remembers everything** – devices, volume and filters come back every time you start
 - 🪶 **Local and private** – no accounts, no internet, no telemetry; free and open source
 
@@ -178,10 +190,10 @@ python pureaux.py
 
 ### 🚀 Getting started
 
-1. Pick the **Input** your console is on (e.g. *Line In* or *Microphone*) and where to **Play on**.
+1. Pick the **Input** your console is on (e.g. *Line In* or *Microphone*) and the **Monitoring** output.
 2. Click **Start** (after that it starts by itself).
 3. Make the game silent (e.g. pause in a menu without music) and click **Detect whine**.
-4. In the same silence click **Set automatically** next to the *Noise gate* – or drag the threshold line on the meter
+4. In the same silence click **Set threshold automatically** in the *Noise gate* card – or drag the threshold line on the gate bar
    just above the noise bar. When nothing plays, the gate is *closed* and the noise is gone.
 5. Done – everything is saved automatically.
 
@@ -189,11 +201,14 @@ python pureaux.py
 
 | | |
 |---|---|
-| 🚪 **Noise gate** | lets sound through only above the threshold: opens in 2 ms, 6 dB hysteresis; *More settings* has hold, release and reduction (up to full) |
+| 🚪 **Noise gate** | lets sound through only above the threshold: opens in 2 ms, 6 dB hysteresis; threshold, reduction (up to full), hold, release |
+| 📈 **Threshold follows the noise** | optional: the gate tracks the noise level, so you don't have to set it again after changing the console volume |
 | 📢 **Whine removal** | finds up to 6 steady tones (e.g. 360 Hz and its multiples) and removes them with ~40 Hz wide notch filters – the rest of the sound stays |
 | 🌙 **Night mode** | compressor: quiet sounds louder, explosions softer |
 | 〰️ **Remove rumble** | high-pass below 40 Hz for hum and DC |
-| 🔊 **Volume in %** | 0–400%, mute button (**M** key), limiter against clipping |
+| 🎚️ **Equalizer** | bass (120 Hz), mid (1 kHz), treble (6 kHz), ±12 dB |
+| 🎧 **Channels** | stereo, mono, left only, right only, swap sides |
+| 🔊 **Volume in %** | 0–400% with 50–300% buttons, mute (**M** in the window, **Ctrl+Shift+M** anywhere), limiter against clipping |
 | 📊 **L/R meters** | live level with the threshold line and gate state (open / closed) |
 | 👀 **Before / after preview** | *Over time*: last 6 s – gray is the input, colored is what you hear, dashed is the threshold. *Frequencies*: spectrum with removed whine marked. Change a setting → the preview switches to the view that shows its effect |
 | ⏺️ **Recording** | one-click recording to WAV |
@@ -209,18 +224,23 @@ python pureaux.py
 
 <details><summary>I can't hear anything</summary>
 
-Check that mute is off (red speaker button, **M** key) and that the right input is selected.
-If the meter moves but there's no sound, pick another device under **Play on**.
+Check that mute is off (red *Muted* button, **M** / **Ctrl+Shift+M**) and that the right input is selected.
+If the meter moves but there's no sound, pick another device under **Monitoring**.
 </details>
 
 <details><summary>The gate cuts quiet game sounds</summary>
 
-Move the **Threshold** left (drag the line on the meter) or, under *More settings*, increase **Hold** and **Release**.
+Move the **Threshold** left (drag the line on the gate bar) or increase **Hold** and **Release**.
+</details>
+
+<details><summary>I hear it in one ear only</summary>
+
+**Tone & channels → Channels → Mono (both ears)**. Often the jack plug isn't pushed all the way in or the cable is mono.
 </details>
 
 <details><summary>The sound is delayed / crackles</summary>
 
-**Settings → Buffer latency**: *Low* = less delay, *Safe* = no crackling on slower PCs. The filters add no delay of their own.
+**Devices → Buffer latency**: *Low* = less delay, *Safe* = no crackling on slower PCs. The filters add no delay of their own.
 </details>
 
 <details><summary>Where are the settings and recordings?</summary>
@@ -234,11 +254,13 @@ Settings: `%APPDATA%\PureAux\config.json`. Recordings: `Documents\PureAux - nagr
 
 Wszystko w dziedzinie czasu, bez dodatkowego opóźnienia: filtry notch (`scipy.signal.iirnotch`, Q = max(30, f/40)) na
 tonach wykrytych z uśrednionego widma (FFT 16384, wyróżnienie > 12 dB ponad medianę tła) → opcjonalny górnoprzepustowy 40 Hz →
-bramka szczytowa (atak 2 ms, histereza 6 dB, przytrzymanie, wykładnicze zamykanie) → opcjonalny kompresor → głośność / wyciszenie → ogranicznik.
+bramka szczytowa (atak 2 ms, histereza 6 dB, przytrzymanie, wykładnicze zamykanie; opcjonalnie próg = najniższy szczyt szumu z okien 0,5 s + zapas) →
+korektor (filtry RBJ: półka 120 Hz, szczyt 1 kHz, półka 6 kHz) → opcjonalny kompresor → głośność / wyciszenie → ogranicznik.
 
 Everything runs in the time domain with no added delay: notch filters (`scipy.signal.iirnotch`, Q = max(30, f/40)) on
 tones found in the averaged spectrum (16384-point FFT, prominence > 12 dB over the median background) → optional 40 Hz high-pass →
-peak noise gate (2 ms attack, 6 dB hysteresis, hold, exponential release) → optional compressor → volume / mute → limiter.
+peak noise gate (2 ms attack, 6 dB hysteresis, hold, exponential release; optional threshold = lowest noise peak of 0.5 s windows + margin) →
+equalizer (RBJ biquads: 120 Hz shelf, 1 kHz peak, 6 kHz shelf) → optional compressor → volume / mute → limiter.
 Written in Python: `numpy`, `scipy`, `sounddevice`, `tkinter`.
 
 ## 📄 Licencja · License

@@ -7,8 +7,10 @@ Tor dzwieku (wszystko w dziedzinie czasu, bez dodatkowego opoznienia):
   2. Usun dudnienie  - filtr gornoprzepustowy 40 Hz (opcjonalnie).
   3. Bramka szumow   - przepuszcza dzwiek tylko, gdy jego szczyt jest powyzej progu;
                        w ciszy wycisza szum. Dzwieku gry nie zmienia.
-  4. Tryb nocny      - kompresor: ciche glosniej, wybuchy ciszej (opcjonalnie).
-  5. Glosnosc + wycisz + limiter.
+  4. Korektor        - bas / srodek / sopran.
+  5. Tryb nocny      - kompresor: ciche glosniej, wybuchy ciszej (opcjonalnie).
+  6. Glosnosc + wycisz + limiter.
+Na wejsciu mozna wybrac tryb kanalow (stereo, mono, tylko lewy/prawy, zamiana).
 """
 import collections
 import datetime
@@ -29,7 +31,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 APP_NAME = "PureAux"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PureAux")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 REC_DIR = os.path.join(os.path.expanduser("~"), "Documents", "PureAux - nagrania")
@@ -103,6 +105,30 @@ def detect_whine(raw, sr):
     return sorted(freqs), loud
 
 
+def _biquad(kind, f0, gain_db, sr, q=0.9):
+    """Filtr RBJ (Audio EQ Cookbook) jako jeden wiersz SOS."""
+    A = 10 ** (gain_db / 40.0)
+    w0 = 2 * np.pi * f0 / sr
+    cw, sw = np.cos(w0), np.sin(w0)
+    if kind == "peak":
+        al = sw / (2 * q)
+        b = [1 + al * A, -2 * cw, 1 - al * A]
+        a = [1 + al / A, -2 * cw, 1 - al / A]
+    else:
+        al = sw / 2 * np.sqrt(2.0)
+        sq = 2 * np.sqrt(A) * al
+        if kind == "low":
+            b = [A * ((A + 1) - (A - 1) * cw + sq), 2 * A * ((A - 1) - (A + 1) * cw), A * ((A + 1) - (A - 1) * cw - sq)]
+            a = [(A + 1) + (A - 1) * cw + sq, -2 * ((A - 1) + (A + 1) * cw), (A + 1) + (A - 1) * cw - sq]
+        else:
+            b = [A * ((A + 1) + (A - 1) * cw + sq), -2 * A * ((A - 1) + (A + 1) * cw), A * ((A + 1) + (A - 1) * cw - sq)]
+            a = [(A + 1) - (A - 1) * cw + sq, 2 * ((A - 1) - (A + 1) * cw), (A + 1) - (A - 1) * cw - sq]
+    return np.array([b[0] / a[0], b[1] / a[0], b[2] / a[0], 1.0, a[1] / a[0], a[2] / a[0]])
+
+
+CH_MODES = ["stereo", "mono", "left", "right", "swap"]
+
+
 class Chain:
     """Tor filtrow w dziedzinie czasu: notch -> gornoprzepustowy -> bramka -> kompresor."""
 
@@ -117,6 +143,13 @@ class Chain:
         self.notch_on = True
         self.highpass = False
         self.night = False
+        self.enabled = True                    # glowny przelacznik "Filtry wlaczone"
+        self.ch_mode = "stereo"
+        self.gate_auto = False                 # prog sam podaza za poziomem szumu
+        self.gate_margin = 8.0
+        self._eq = None
+        self._hist_db = collections.deque(maxlen=int(4 * sr / BLOCK))
+        self._auto_cnt = 0
         self._notch = None                     # [sos, zi] - podmieniane w calosci z watku GUI
         self._hp_sos = butter(2, 40.0, "highpass", fs=sr, output="sos")
         self._hp_zi = np.zeros((self._hp_sos.shape[0], 2, nch))
@@ -142,6 +175,38 @@ class Chain:
             return
         sos = np.vstack(sos)
         self._notch = [sos, np.zeros((sos.shape[0], 2, self.nch))]
+
+    def set_eq(self, bass, mid, treble):
+        rows = []
+        if abs(bass) >= 0.5:
+            rows.append(_biquad("low", 120.0, bass, self.sr))
+        if abs(mid) >= 0.5:
+            rows.append(_biquad("peak", 1000.0, mid, self.sr))
+        if abs(treble) >= 0.5:
+            rows.append(_biquad("high", 6000.0, treble, self.sr))
+        if not rows:
+            self._eq = None
+            return
+        sos = np.vstack(rows)
+        self._eq = [sos, np.zeros((sos.shape[0], 2, self.nch))]
+
+    def _follow_noise(self, db, n):
+        """Prog nadazajacy za szumem: najnizszy ze szczytow okien 0,5 s z ostatnich 4 s + zapas (>= histereza)."""
+        self._hist_db.append(db)
+        self._auto_cnt += n
+        if self._auto_cnt < 0.25 * self.sr:
+            return
+        self._auto_cnt = 0
+        arr = np.fromiter(self._hist_db, float)
+        k = max(1, int(0.5 * self.sr / BLOCK))
+        m = len(arr) // k
+        if m < 2:
+            return
+        floor = min(float(arr[i * k:(i + 1) * k].max()) for i in range(m))
+        target = max(THR_MIN, min(THR_MAX, floor + self.gate_margin))
+        thr = self.gate_thr
+        # w dol od razu, w gore powoli (3 dB/s) - glosna gra nie podbije progu skokowo
+        self.gate_thr = target if target < thr else thr + min(target - thr, 0.75)
 
     def start_measure(self, seconds):
         self._meas = []
@@ -173,7 +238,7 @@ class Chain:
 
     @property
     def gate_is_open(self):
-        return (not self.gate_on) or self.g > 0.5
+        return (not self.gate_on) or (not self.enabled) or self.g > 0.5
 
     # ---- przetwarzanie (watek audio)
     def process(self, x):
@@ -181,11 +246,21 @@ class Chain:
         if self._cap is not None and self._cap_left > 0:
             self._cap.append(x.copy())
             self._cap_left -= n
+        m = self.ch_mode
+        if m == "mono":
+            x = np.repeat(x.mean(axis=1, keepdims=True), 2, axis=1)
+        elif m == "left":
+            x = np.repeat(x[:, :1], 2, axis=1)
+        elif m == "right":
+            x = np.repeat(x[:, 1:2], 2, axis=1)
+        elif m == "swap":
+            x = np.ascontiguousarray(x[:, ::-1])
         y = x
+        on = self.enabled
         nt = self._notch
-        if self.notch_on and nt is not None:
+        if on and self.notch_on and nt is not None:
             y, nt[1] = sosfilt(nt[0], y, axis=0, zi=nt[1])
-        if self.highpass:
+        if on and self.highpass:
             y, self._hp_zi = sosfilt(self._hp_sos, y, axis=0, zi=self._hp_zi)
         y = np.asarray(y, dtype=np.float32)
 
@@ -197,6 +272,8 @@ class Chain:
         if self._meas is not None and self._meas_left > 0:
             self._meas.append(db)
             self._meas_left -= n
+        if self.gate_auto:
+            self._follow_noise(db, n)
 
         # bramka: szybkie otwarcie (2 ms), przytrzymanie, plynne zamkniecie, histereza 6 dB
         thr = self.gate_thr
@@ -207,7 +284,7 @@ class Chain:
             self.hold -= n
             if self.hold <= 0:
                 self.open = False
-        if self.gate_on:
+        if on and self.gate_on:
             floor = 0.0 if self.gate_range >= GATE_FULL - 0.5 else 10 ** (-self.gate_range / 20.0)
             tgt = 1.0 if self.open else floor
             k = self._att if tgt > self.g else 1 - np.exp(-1 / (max(5.0, self.gate_release) / 1000.0 * self.sr))
@@ -217,8 +294,12 @@ class Chain:
         else:
             self.g = 1.0
 
+        eq = self._eq
+        if on and eq is not None:
+            y, eq[1] = sosfilt(eq[0], y, axis=0, zi=eq[1])
+            y = np.asarray(y, dtype=np.float32)
         # tryb nocny: kompresor (prog -28 dB, 4:1, kolano 12 dB, +8 dB wyrownania)
-        if self.night:
+        if on and self.night:
             p2 = float(np.abs(y).max())
             d = 20 * np.log10(p2) if p2 > 1e-7 else -140.0
             tau = 0.003 if d > self.comp_env else 0.25
@@ -317,9 +398,13 @@ class Recorder:
 
 
 # --------------------------------------------------------------------------- silnik audio
-DEFAULT_PARAMS = dict(gate_on=True, gate_thr=-45.0, gate_hold=150.0, gate_release=80.0, gate_range=GATE_FULL,
-                      notch_on=True, notches=[], night=False, highpass=False, volume_pct=100.0)
-CHAIN_KEYS = ("gate_on", "gate_thr", "gate_hold", "gate_release", "gate_range", "notch_on", "night", "highpass")
+DEFAULT_PARAMS = dict(enabled=True, gate_on=True, gate_thr=-45.0, gate_hold=150.0, gate_release=80.0,
+                      gate_range=GATE_FULL, gate_auto=False, gate_margin=8.0, notch_on=True, notches=[],
+                      night=False, highpass=False, ch_mode="stereo", eq_bass=0.0, eq_mid=0.0, eq_treble=0.0,
+                      volume_pct=100.0)
+CHAIN_KEYS = ("enabled", "gate_on", "gate_thr", "gate_hold", "gate_release", "gate_range", "gate_auto",
+              "gate_margin", "notch_on", "night", "highpass", "ch_mode")
+EQ_KEYS = ("eq_bass", "eq_mid", "eq_treble")
 
 
 class Engine:
@@ -341,6 +426,8 @@ class Engine:
         self.reset_stats()
 
     def reset_stats(self):
+        self.peak_in = 0.0
+        self.peak_out = 0.0
         self.gain = 0.0
         self.lim = 1.0
         self.primed = False
@@ -359,6 +446,8 @@ class Engine:
                 setattr(ch, k, v)
             elif k == "notches":
                 ch.set_notches(v)
+            elif k in EQ_KEYS:
+                ch.set_eq(*(self.params[q] for q in EQ_KEYS))
 
     def start(self, in_idx, out_idx):
         self.stop()
@@ -374,6 +463,7 @@ class Engine:
         for k in CHAIN_KEYS:
             setattr(ch, k, self.params[k])
         ch.set_notches(self.params["notches"])
+        ch.set_eq(*(self.params[q] for q in EQ_KEYS))
         self.chain = ch
         self.sr = sr
         self.ring = Ring(sr * 2, 2)
@@ -476,7 +566,10 @@ class Engine:
             if self.sout is not None:
                 self.ring.write(y)
             # podglad: przed i po filtrach
-            self.hist.append((float(np.abs(x).max()), float(np.abs(y).max())))
+            pi, po = float(np.abs(x).max()), float(np.abs(y).max())
+            self.peak_in = max(self.peak_in, pi)
+            self.peak_out = max(self.peak_out, po)
+            self.hist.append((pi, po))
             n = min(len(y), SCOPE_N)
             pos = self.scope_pos
             idx = (pos + np.arange(n)) % SCOPE_N
@@ -514,6 +607,66 @@ class Engine:
 
 # --------------------------------------------------------------------------- jezyk
 EN = {
+    'czysty dźwięk z AUX': 'clean sound from AUX',
+    'Czysty dźwięk z AUX – filtr szumów i pisków': 'Clean sound from AUX – hiss & whine filter',
+    'Filtry włączone': 'Filters on',
+    'Urządzenia': 'Devices',
+    'Wybór jest zapamiętywany – przy każdym uruchomieniu to samo urządzenie.': 'Your choice is remembered – the same device every time you start.',
+    'Odsłuch (gdzie ma grać)': 'Monitoring (where to play)',
+    'Odśwież listę': 'Refresh list',
+    'Odsłuch i nagrywanie': 'Monitoring & recording',
+    'Głośność działa za filtrem – nie zmienia jego pracy.': "Volume is applied after the filter – it doesn't change how it works.",
+    'Głośność odsłuchu': 'Monitoring volume',
+    '100% = oryginalna głośność, 200% = dwa razy głośniej.': '100% = original volume, 200% = twice as loud.',
+    'Wyciszaj skrótem Ctrl+Shift+M (działa też w grze)': 'Mute with Ctrl+Shift+M (works in games too)',
+    'Brzmienie i kanały': 'Tone & channels',
+    'Korektor działa za bramką – nie zmienia jej pracy.': "The equalizer works after the gate – it doesn't change how the gate works.",
+    'Bas': 'Bass',
+    'Środek': 'Mid',
+    'Sopran': 'Treble',
+    'Wyzeruj korektor': 'Reset equalizer',
+    'Kanały': 'Channels',
+    'Mono pomaga, gdy dźwięk z konsoli słychać tylko w jednym uchu.': 'Mono helps when you hear the console in one ear only.',
+    'Tryb nocny (ciche głośniej, wybuchy ciszej)': 'Night mode (quiet louder, explosions softer)',
+    'Usuń dudnienie (poniżej 40 Hz)': 'Remove rumble (below 40 Hz)',
+    'Wycina dźwięk tylko w ciszy – nie rusza dźwięku gry. Bez nauki.': 'Cuts sound only in silence – game sound stays untouched. No learning.',
+    'Bramka włączona': 'Gate on',
+    'Pasek = poziom wejścia, linia = próg. Kliknij albo przeciągnij, żeby ustawić próg.': 'Bar = input level, line = threshold. Click or drag to set the threshold.',
+    'Ustaw próg automatycznie': 'Set threshold automatically',
+    '(2 s ciszy w konsoli)': '(2 s of silence on the console)',
+    'Próg sam podąża za szumem (np. po zmianie głośności konsoli)': 'Threshold follows the noise (e.g. after changing console volume)',
+    'Poniżej progu = cisza i dźwięk jest wycinany. Ustaw tuż nad szumem.': 'Below the threshold = silence, the sound is cut. Set it just above the noise.',
+    'Zapas nad szumem': 'Margin above noise',
+    'Dłużej = łagodniejsze wyciszanie końcówek dźwięku.': 'Longer = softer fade-out of sound tails.',
+    'Wycisz grę i kliknij „Wykryj pisk” – program sam znajdzie piski i je wytnie.': 'Silence the game and click “Detect whine” – it finds and removes the whine.',
+    'Wycinaj piski': 'Remove whine',
+    'Podgląd': 'Preview',
+    'Skrót Ctrl+Shift+M jest zajęty przez inny program.': 'Ctrl+Shift+M is already used by another program.',
+    'Najpierw kliknij Start.': 'Click Start first.',
+    'Mierzę szum… zostaw konsolę w ciszy': 'Measuring noise… keep the console silent',
+    'Nie udało się uruchomić audio:\n\n{}\n\nSpróbuj zaznaczyć „Pokaż wszystkie sterowniki” i wybrać to samo urządzenie z innym sterownikiem.': "Couldn't start audio:\n\n{}\n\nTry turning on “Show all drivers” and pick the same device with a different driver.",
+    '■  Zatrzymaj nagrywanie': '■  Stop recording',
+    '●  Nagrywaj do WAV': '●  Record to WAV',
+    'Wyciszone': 'Muted',
+    'Wycisz': 'Mute',
+    '●  Zatrzymane': '●  Stopped',
+    '●  Wyciszone': '●  Muted',
+    '●  Działa': '●  Running',
+    'Nagrywanie: {}': 'Recording: {}',
+    'Próg ustawiony: {} dB': 'Threshold set: {} dB',
+    'Urządzenie się rozłączyło – próbuję wznowić…': 'Device disconnected – trying to reconnect…',
+    'WEJ': 'IN',
+    'WYJ': 'OUT',
+    'bramka czeka na Start': 'gate waits for Start',
+    'bramka wyłączona': 'gate off',
+    '●  otwarta – gra': '●  open – playing',
+    '●  zamknięta – cisza': '●  closed – silence',
+    'Systemowy przełącza się razem z Windowsem.': 'System follows your Windows setting.',
+    'Stereo': 'Stereo',
+    'Mono (oba uszy)': 'Mono (both ears)',
+    'Tylko lewy kanał': 'Left channel only',
+    'Tylko prawy kanał': 'Right channel only',
+    'Zamień lewy ↔ prawy': 'Swap left ↔ right',
     "Czysty dźwięk z AUX": "Clean sound from AUX",
     "Ustawienia": "Settings",
     "Na żywo": "Live",
@@ -657,10 +810,10 @@ THEME_MODES = [("dark", "Ciemny"), ("light", "Jasny"), ("system", "Systemowy")]
 
 NEUTRALS = {
     "dark": dict(bg="#0f1115", surface="#171a21", surface2="#222631", hover="#2b303c",
-                 border="#2c313d", text="#e8eaef", muted="#a0a7b4", track="#262b36",
+                 border="#2c313d", text="#e8eaef", muted="#a0a7b4", track="#262b36", spec_bg="#0b0d11", grid_text="#646b78",
                  success="#34d399", warning="#fbbf24", danger="#f87171"),
     "light": dict(bg="#f2f3f7", surface="#ffffff", surface2="#eceef3", hover="#e1e4eb",
-                  border="#d8dbe3", text="#151922", muted="#5a6170", track="#e4e7ee",
+                  border="#d8dbe3", text="#151922", muted="#5a6170", track="#e4e7ee", spec_bg="#f8f9fb", grid_text="#8b919c",
                   success="#047857", warning="#b45309", danger="#dc2626"),
 }
 
@@ -730,10 +883,10 @@ def build_theme(mode, accent):
     T["chip_text"] = ensure_contrast(acc, T["accent_soft"])
     T["danger_fg"] = readable_on(T["danger"])
     T["meter_off"] = _mix(T["muted"], T["surface2"], 0.35)
-    T["accent_text2"] = ensure_contrast(acc, T["surface2"], 3.0)
-    T["viz_fill"] = _mix(T["surface2"], acc, 0.30)
-    T["viz_in"] = _mix(T["surface2"], T["muted"], 0.75)
-    T["grid"] = _mix(T["surface2"], T["muted"], 0.18)
+    T["accent_line"] = ensure_contrast(acc, T["spec_bg"], 3.0)
+    T["viz_fill"] = _mix(T["spec_bg"], acc, 0.28)
+    T["viz_in"] = _mix(T["spec_bg"], T["muted"], 0.8)
+    T["grid"] = _mix(T["spec_bg"], T["muted"], 0.16)
     return T
 
 
@@ -764,10 +917,10 @@ class ThemeImages:
         from PIL import Image, ImageDraw, ImageTk
         self.Image, self.ImageDraw, self.ImageTk = Image, ImageDraw, ImageTk
         s = scale
-        self.sw_size = (int(round(46 * s)), int(round(26 * s)))
-        self.sw_track = (int(round(46 * s)), int(round(26 * s)))
+        self.sw_size = (int(round(52 * s)), int(round(24 * s)))   # przelacznik + odstep od tekstu
+        self.sw_track = (int(round(42 * s)), int(round(24 * s)))
         self.tr_size = (int(round(40 * s)), int(round(22 * s)))
-        self.sl_size = (int(round(22 * s)), int(round(22 * s)))
+        self.sl_size = (int(round(20 * s)), int(round(22 * s)))
         self.ic = int(round(20 * s))
         self.s = s
         blank = lambda size: ImageTk.PhotoImage(Image.new("RGBA", size, (0, 0, 0, 0)))
@@ -837,7 +990,7 @@ class ThemeImages:
 
     def paint(self, T):
         knob = "#ffffff" if contrast("#ffffff", T["accent"]) >= 1.6 else "#111318"
-        self.img["off"].paste(self._switch(T["track"], T["muted"], False, T["border"]))
+        self.img["off"].paste(self._switch(T["surface2"], T["muted"], False, T["border"]))
         self.img["off_h"].paste(self._switch(T["hover"], T["text"], False, T["muted"]))
         self.img["on"].paste(self._switch(T["accent"], knob, True))
         self.img["on_h"].paste(self._switch(T["accent_hover"], knob, True))
@@ -848,15 +1001,13 @@ class ThemeImages:
         cy = self.tr_size[1] * ss // 2
         d.rounded_rectangle((0, cy - h // 2, self.tr_size[0] * ss - 1, cy + h // 2), radius=h // 2, fill=T["track"])
         self.img["trough"].paste(self._done(im, self.tr_size))
-        for key, col in (("knob", "#ffffff"), ("knob_h", "#ffffff"), ("knob_d", T["border"])):
+        for key, col in (("knob", T["accent"]), ("knob_h", T["accent_hover"]), ("knob_d", T["border"])):
             im, d, ss = self._canvas(self.sl_size)
             w, hh = self.sl_size[0] * ss, self.sl_size[1] * ss
             r = w // 2 - 1
-            ring = col if key != "knob_h" else T["accent_hover"]
-            d.ellipse((w // 2 - r, hh // 2 - r, w // 2 + r, hh // 2 + r),
-                      fill=T["accent"] if key != "knob_d" else T["border"])
-            inner = int((5 if key == "knob_h" else 4) * self.s * ss)
-            d.ellipse((w // 2 - r + inner, hh // 2 - r + inner, w // 2 + r - inner, hh // 2 + r - inner), fill=col)
+            ring = int(3 * self.s * ss)
+            d.ellipse((w // 2 - r, hh // 2 - r, w // 2 + r, hh // 2 + r), fill=T["surface"])
+            d.ellipse((w // 2 - r + ring, hh // 2 - r + ring, w // 2 + r - ring, hh // 2 + r - ring), fill=col)
             self.img[key].paste(self._done(im, self.sl_size))
         for name in ICONS:
             if name == "mute_on":
@@ -925,6 +1076,53 @@ class ScrollArea(ttk.Frame):
         return "break"
 
 
+class GlobalHotkey:
+    """Globalny skrot (dziala tez, gdy okno nie jest aktywne - np. w grze). Liczy nacisniecia."""
+
+    def __init__(self, mods=0x0002 | 0x0004, vk=0x4D):   # Ctrl + Shift + M
+        self.mods, self.vk = mods | 0x4000, vk             # MOD_NOREPEAT
+        self.pressed = 0
+        self.ok = None
+        self._tid = None
+        self._th = None
+
+    def start(self):
+        if self._th is not None:
+            return
+
+        def run():
+            import ctypes
+            import ctypes.wintypes as wt
+            u = ctypes.windll.user32
+            self._tid = ctypes.windll.kernel32.GetCurrentThreadId()
+            self.ok = bool(u.RegisterHotKey(None, 1, self.mods, self.vk))
+            if not self.ok:
+                return
+            msg = wt.MSG()
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312:      # WM_HOTKEY
+                    self.pressed += 1
+            u.UnregisterHotKey(None, 1)
+        self._th = threading.Thread(target=run, daemon=True)
+        self._th.start()
+
+    def stop(self):
+        if self._th is None:
+            return
+        try:
+            import ctypes
+            if self._tid:
+                ctypes.windll.user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)   # WM_QUIT
+        except Exception:
+            pass
+        self._th = None
+        self._tid = None
+        self.ok = None
+
+
+CH_LABELS = ["Stereo", "Mono (oba uszy)", "Tylko lewy kanał", "Tylko prawy kanał", "Zamień lewy ↔ prawy"]
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -937,26 +1135,21 @@ class App:
         self._last_health = time.time()
         self._last_sys_check = time.time()
         self._want_running = False
-        self._meter = [0.0, 0.0]
+        self._meter = [-90.0, -90.0]
+        self._glvl = -90.0
         self._gate_measuring = False
         self._whine_measuring = False
-        self._drag_thr = False
-        self._adv_open = False
-        self._note_until = 0.0
         self._roles = {}          # widget -> rola koloru (success/warning/...)
         self._settings = None
+        self.hotkey = GlobalHotkey()
+        self._hk_seen = 0
         self.lang_mode = self.cfg.get("lang", "auto")
         set_lang(self.lang_mode)
         self.theme_mode = self.cfg.get("theme_mode", "dark")
         self.accent = self.cfg.get("accent", ACCENTS_BASIC[0][1])
-        self.latency_key = self.cfg.get("latency", "Normalne")
-        if self.latency_key not in LATENCY_MODES:
-            self.latency_key = "Normalne"
-        self.var_all = tk.BooleanVar(value=self.cfg.get("show_all_apis", False))
-        self.var_auto = tk.BooleanVar(value=self.cfg.get("autostart", True))
         self.T = build_theme(self.theme_mode, self.accent)
 
-        root.title(APP_NAME)
+        root.title(f"{APP_NAME} - " + tr("czysty dźwięk z AUX"))
         self.style = ttk.Style()
         self.scale = root.winfo_fpixels("1i") / 96.0
         self.timg = None
@@ -969,9 +1162,11 @@ class App:
         except Exception:
             self.style.theme_use("clam")
         try:
-            root.iconphoto(True, tk.PhotoImage(file=os.path.join(ICON_DIR, "ikona.png")))
+            self.icon_full = tk.PhotoImage(file=os.path.join(ICON_DIR, "ikona.png"))
+            self.icon_small = self.icon_full.subsample(24)
+            root.iconphoto(True, self.icon_full)
         except Exception:
-            pass
+            self.icon_full = self.icon_small = None
         root.bind_class("TCombobox", "<MouseWheel>", lambda e: self.area.wheel(e))
         root.bind_all("<MouseWheel>", lambda e: self.area.wheel(e))
         root.bind("<KeyPress-m>", self._key_mute)
@@ -982,6 +1177,7 @@ class App:
         self.apply_theme()
         self._set_status()
         self._fit_window()
+        self._hotkey_toggled(save=False)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(40, self.tick)
         if self.cfg.get("autostart", True) and self.cfg.get("input"):
@@ -994,8 +1190,6 @@ class App:
         root = self.root
         root.update_idletasks()
         s = self.scale
-        W = int(470 * s)
-        H = self.area.inner.winfo_reqheight() + self.hdr.winfo_reqheight() + int(40 * s)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         top, bottom = 0, sh - int(48 * s)
         try:   # obszar roboczy ekranu (bez paska zadan)
@@ -1006,11 +1200,13 @@ class App:
                 top, bottom = rc.top, rc.bottom
         except Exception:
             pass
-        title = int(40 * s)     # pasek tytulu i ramka okna
+        W = min(max(self.outer.winfo_reqwidth(), int(1000 * s)), sw - 40)
+        H = self.area.inner.winfo_reqheight() + self.hdr.winfo_reqheight() + int(40 * s)
+        title = int(40 * s)
         H = min(H, bottom - top - title - int(16 * s))
         y = top + max(0, (bottom - top - title - H) // 2)
         root.geometry(f"{W}x{H}+{max(0, (sw - W) // 2)}+{y}")
-        root.minsize(int(400 * s), int(420 * s))
+        root.minsize(int(760 * s), int(480 * s))
 
     # ------------------------------------------------------------------ motyw
     def set_text(self, widget, text=None, role=None):
@@ -1044,21 +1240,18 @@ class App:
         st.configure("TFrame", background=T["bg"])
         st.configure("Card.TFrame", background=T["surface"], bordercolor=T["border"], relief="solid", borderwidth=1)
         st.configure("Inner.TFrame", background=T["surface"])
-        st.configure("Logo.TFrame", background=T["accent_soft"])
         st.configure("TLabel", background=T["bg"], foreground=T["text"])
         st.configure("Card.TLabel", background=T["surface"], foreground=T["text"])
         st.configure("Field.TLabel", background=T["surface"], foreground=T["muted"], font=F_SMALL)
         st.configure("Hint.TLabel", background=T["surface"], foreground=T["muted"], font=F_SMALL)
-        st.configure("Foot.TLabel", background=T["bg"], foreground=T["muted"], font=F_SMALL)
-        st.configure("RowTitle.TLabel", background=T["surface"], foreground=T["text"], font=F_H)
-        st.configure("Value.TLabel", background=T["surface"], foreground=T["text"], font=F_VALUE)
+        st.configure("CardTitle.TLabel", background=T["surface"], foreground=T["text"], font=F_H)
+        st.configure("Value.TLabel", background=T["surface"], foreground=T["accent_text"], font=F_VALUE)
         st.configure("Title.TLabel", background=T["bg"], foreground=T["text"], font=F_TITLE)
         st.configure("Sub.TLabel", background=T["bg"], foreground=T["muted"], font=F_SMALL)
-        st.configure("Logo.TLabel", background=T["accent_soft"])
-        st.configure("Icon.TLabel", background=T["surface"])
+        st.configure("Pill.TLabel", background=T["surface"], foreground=T["muted"], font=F_SMALL,
+                     padding=(14, 8), relief="solid", borderwidth=1, bordercolor=T["border"])
         st.configure("Chip.TLabel", background=T["accent_soft"], foreground=T["chip_text"], font=F_PILL,
                      padding=(10, 4))
-        st.configure("TSeparator", background=T["border"])
 
         def btn(name, bg, fg, hover, border=None, pad=(16, 9)):
             st.configure(name, background=bg, foreground=fg, bordercolor=border or bg, lightcolor=bg,
@@ -1071,21 +1264,27 @@ class App:
         btn("TButton", T["surface2"], T["text"], T["hover"], T["border"])
         btn("Accent.TButton", T["accent"], T["accent_fg"], T["accent_hover"])
         btn("Danger.TButton", T["danger"], T["danger_fg"], _mix(T["danger"], T["bg"], 0.2))
-        btn("Head.TButton", T["surface"], T["text"], T["hover"], T["border"], pad=(12, 7))
-        btn("Mute.TButton", T["surface2"], T["text"], T["hover"], T["border"], pad=(9, 9))
-        btn("MuteOn.TButton", T["danger"], T["danger_fg"], _mix(T["danger"], T["bg"], 0.2), pad=(9, 9))
-        btn("Link.TButton", T["surface"], T["accent_text"], T["surface2"], T["surface"], pad=(2, 4))
-        st.configure("Link.TButton", anchor="w", font=F_BTN)
+        btn("Small.TButton", T["surface2"], T["text"], T["hover"], T["border"], pad=(12, 5))
+        st.configure("Small.TButton", font=F_SMALL)
+        btn("Mute.TButton", T["surface2"], T["text"], T["hover"], T["border"], pad=(9, 6))
+        btn("MuteOn.TButton", T["danger"], T["danger_fg"], _mix(T["danger"], T["bg"], 0.2), pad=(9, 6))
 
-        st.configure("TCheckbutton", background=T["surface"], foreground=T["text"], focuscolor=T["accent"],
-                     padding=(2, 2), indicatormargin=(0, 0, 0, 0))
-        st.map("TCheckbutton", background=[("active", T["surface"])])
-        st.configure("Set.TCheckbutton", indicatormargin=(0, 0, 10, 0), padding=(0, 5))
+        st.configure("TCheckbutton", background=T["surface"], foreground=T["text"],
+                     indicatormargin=(0, 0, 10, 0), focuscolor=T["accent"], padding=(0, 5))
+        st.map("TCheckbutton", background=[("active", T["surface"])], foreground=[("disabled", T["muted"])])
+        st.configure("Hdr.TCheckbutton", background=T["bg"], foreground=T["text"], font=F_BTN)
+        st.map("Hdr.TCheckbutton", background=[("active", T["bg"])])
         st.configure("Seg.Toolbutton", background=T["surface2"], foreground=T["text"], padding=(18, 9),
                      bordercolor=T["border"], lightcolor=T["surface2"], darkcolor=T["surface2"],
                      font=F_BTN, relief="flat", anchor="center")
         st.map("Seg.Toolbutton",
                background=[("selected", T["accent"]), ("active", T["hover"])],
+               foreground=[("selected", T["accent_fg"])],
+               lightcolor=[("selected", T["accent"])], darkcolor=[("selected", T["accent"])])
+        st.configure("SegS.Toolbutton", background=T["surface2"], foreground=T["muted"], padding=(12, 5),
+                     bordercolor=T["border"], lightcolor=T["surface2"], darkcolor=T["surface2"], font=F_SMALL,
+                     relief="flat", anchor="center")
+        st.map("SegS.Toolbutton", background=[("selected", T["accent"]), ("active", T["hover"])],
                foreground=[("selected", T["accent_fg"])],
                lightcolor=[("selected", T["accent"])], darkcolor=[("selected", T["accent"])])
         st.configure("Horizontal.TScale", background=T["surface"], troughcolor=T["surface"],
@@ -1096,7 +1295,7 @@ class App:
         st.map("Vertical.TScrollbar", background=[("active", T["hover"])])
         st.configure("TCombobox", fieldbackground=T["surface2"], background=T["surface2"],
                      foreground=T["text"], arrowcolor=T["text"], bordercolor=T["border"],
-                     lightcolor=T["surface2"], darkcolor=T["surface2"], padding=(10, 8), arrowsize=14)
+                     lightcolor=T["surface2"], darkcolor=T["surface2"], padding=(8, 6), arrowsize=14)
         st.map("TCombobox",
                fieldbackground=[("readonly", T["surface2"])], foreground=[("readonly", T["text"])],
                selectbackground=[("readonly", T["surface2"])], selectforeground=[("readonly", T["text"])],
@@ -1108,7 +1307,7 @@ class App:
         r.option_add("*TCombobox*Listbox.selectBackground", T["accent"])
         r.option_add("*TCombobox*Listbox.selectForeground", T["accent_fg"])
         r.option_add("*TCombobox*Listbox.font", F_BODY)
-        for cb in self._combos():
+        for cb in (self.cb_in, self.cb_out, self.cb_lat, self.cb_ch):
             try:
                 pd = cb.tk.call("ttk::combobox::PopdownWindow", cb)
                 cb.tk.call(f"{pd}.f.l", "configure", "-background", T["surface"], "-foreground", T["text"],
@@ -1118,21 +1317,13 @@ class App:
 
         r.configure(bg=T["bg"])
         self.area.canvas.configure(bg=T["bg"])
-        self.meter.configure(bg=T["surface2"])
-        self.lvl_card.configure(bg=T["surface2"], highlightbackground=T["border"])
-        self.viz_bar.configure(bg=T["surface2"])
-        self.viz.configure(bg=T["surface2"])
-        for d, l, key in self.legend:
-            d.configure(bg=T["surface2"], fg=T["accent_text2"] if key == "out" else T["muted"])
-            l.configure(bg=T["surface2"], fg=T["muted"])
-        st.configure("SegS.Toolbutton", background=T["track"], foreground=T["muted"], padding=(10, 4),
-                     bordercolor=T["track"], lightcolor=T["track"], darkcolor=T["track"], font=F_PILL,
-                     relief="flat", anchor="center")
-        st.map("SegS.Toolbutton", background=[("selected", T["surface"]), ("active", T["hover"])],
-               foreground=[("selected", T["text"])],
-               lightcolor=[("selected", T["surface"])], darkcolor=[("selected", T["surface"])],
-               bordercolor=[("selected", T["border"])])
-        self._style_pill()
+        if self.icon_lbl is not None:
+            self.icon_lbl.configure(bg=T["bg"])
+        self.meter.configure(bg=T["surface"])
+        self.gmeter.configure(bg=T["surface"])
+        self.viz.configure(bg=T["spec_bg"], highlightbackground=T["border"])
+        for dot, key in self.legend_dots:
+            dot.configure(bg=T["surface"], fg=T["viz_in"] if key == "in" else T["accent_text"])
         for w in list(self._roles):
             try:
                 self.set_text(w)
@@ -1142,56 +1333,43 @@ class App:
         if self._settings is not None:
             self._settings.refresh()
 
-    def _combos(self):
-        out = [self.cb_in, self.cb_out]
-        if self._settings is not None:
-            out.append(self._settings.cb_lat)
-        return out
-
     # ------------------------------------------------------------------ budowa
-    def _card(self, parent, pady=(0, 12)):
+    def _card(self, parent, title, subtitle=None):
         c = ttk.Frame(parent, style="Card.TFrame", padding=(18, 16))
-        c.pack(fill="x", pady=pady)
+        ttk.Label(c, text=title, style="CardTitle.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        c.wrap = []
+        if subtitle:
+            sub = ttk.Label(c, text=subtitle, style="Hint.TLabel", justify="left")
+            sub.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 12))
+            c.wrap.append(sub)
         c.columnconfigure(0, weight=1)
+        pad = int(44 * self.scale)
+        c.bind("<Configure>", lambda e: [l.configure(wraplength=max(120, e.width - pad)) for l in c.wrap])
         return c
 
-    def _slider(self, parent, row, label, var, frm, to, fmt, cmd):
+    def _field(self, parent, row, label, widget):
+        ttk.Label(parent, text=label, style="Field.TLabel").grid(row=row, column=0, columnspan=3, sticky="w",
+                                                                  pady=(6, 3))
+        widget.grid(row=row + 1, column=0, columnspan=3, sticky="ew")
+
+    def _slider(self, parent, row, label, var, frm, to, fmt, cmd, hint=None, col=0, span=3, padx=(0, 0)):
         top = ttk.Frame(parent, style="Inner.TFrame")
-        top.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        top.grid(row=row, column=col, columnspan=span, sticky="ew", pady=(10, 2), padx=padx)
         ttk.Label(top, text=label, style="Card.TLabel").pack(side="left")
         val = ttk.Label(top, text="", style="Value.TLabel")
         val.pack(side="right")
         sc = ttk.Scale(parent, from_=frm, to=to, variable=var, orient="horizontal",
                        command=lambda _=None: (val.configure(text=fmt(var.get())), cmd()))
-        sc.grid(row=row + 1, column=0, columnspan=3, sticky="ew")
+        sc.grid(row=row + 1, column=col, columnspan=span, sticky="ew", padx=padx)
+        if hint:
+            h = ttk.Label(parent, text=hint, style="Hint.TLabel", justify="left")
+            h.grid(row=row + 2, column=col, columnspan=span, sticky="w", padx=padx)
+            if hasattr(parent, "wrap"):
+                parent.wrap.append(h)
         refresh = lambda: val.configure(text=fmt(var.get()))
         refresh()
         self._refreshers.append(refresh)
         return sc, refresh
-
-    def _switch_row(self, parent, row, icon, title, sub, var, cmd, pady=(0, 0)):
-        f = ttk.Frame(parent, style="Inner.TFrame")
-        f.grid(row=row, column=0, columnspan=3, sticky="ew", pady=pady)
-        f.columnconfigure(1, weight=1)
-        ic = ttk.Label(f, image=self.img(icon), style="Logo.TLabel", padding=6)
-        ic.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 12))
-        t = ttk.Label(f, text=title, style="RowTitle.TLabel")
-        t.grid(row=0, column=1, sticky="sw")
-        s = ttk.Label(f, text=sub, style="Hint.TLabel")
-        s.grid(row=1, column=1, sticky="nw")
-        cb = ttk.Checkbutton(f, variable=var, command=cmd, takefocus=True)
-        cb.grid(row=0, column=2, rowspan=2, sticky="e")
-
-        def flip(_e):
-            var.set(not var.get())
-            cmd()
-        for w in (ic, t, s):
-            w.bind("<Button-1>", flip)
-            w.configure(cursor="hand2")
-        return f
-
-    def _sep(self, parent, row):
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=3, sticky="ew", pady=16)
 
     def set_language(self, mode):
         """Zmiana jezyka bez restartu: zapisuje ustawienia i buduje interfejs od nowa."""
@@ -1206,6 +1384,7 @@ class App:
             self._settings.close()
         self.outer.destroy()
         self._roles = {}
+        self.root.title(f"{APP_NAME} - " + tr("czysty dźwięk z AUX"))
         self._build()
         self._load_params_from_cfg()
         self.refresh_devices(select_saved=True)
@@ -1219,153 +1398,218 @@ class App:
     def _build(self):
         s = self.scale
         self._refreshers = []
-        self.outer = outer = ttk.Frame(self.root, padding=(16, 14, 6, 0))
+        self.outer = outer = ttk.Frame(self.root, padding=(20, 16, 10, 0))
         outer.pack(fill="both", expand=True)
 
         # --- naglowek
-        self.hdr = hdr = ttk.Frame(outer, padding=(0, 0, 10, 12))
+        self.hdr = hdr = ttk.Frame(outer, padding=(0, 0, 10, 16))
         hdr.pack(fill="x")
-        logo = ttk.Frame(hdr, style="Logo.TFrame", padding=8)
-        logo.pack(side="left", padx=(0, 12))
-        ttk.Label(logo, image=self.img("logo_big"), style="Logo.TLabel").pack()
-        ttk.Button(hdr, text=tr("Ustawienia"), style="Head.TButton", command=self.open_settings).pack(side="right")
-        self.pill = tk.Canvas(hdr, width=10, height=int(28 * s), highlightthickness=0, bd=0)
-        self.pill.pack(side="right", padx=(10, 10))
+        self.icon_lbl = None
+        if self.icon_small is not None:
+            self.icon_lbl = tk.Label(hdr, image=self.icon_small, bd=0)
+            self.icon_lbl.pack(side="left", padx=(0, 12))
         tt = ttk.Frame(hdr)
-        tt.pack(side="left", fill="x", expand=True)
+        tt.pack(side="left")
         ttk.Label(tt, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
-        self.lbl_sub = ttk.Label(tt, text=tr("Czysty dźwięk z AUX"), style="Sub.TLabel")
-        self.lbl_sub.pack(anchor="w")
+        ttk.Label(tt, text=tr("Czysty dźwięk z AUX – filtr szumów i pisków"), style="Sub.TLabel").pack(anchor="w")
+        ttk.Button(hdr, text=tr("Wygląd"), command=self.open_settings).pack(side="right")
+        self.var_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(hdr, text=tr("Filtry włączone"), variable=self.var_enabled, style="Hdr.TCheckbutton",
+                        command=self._cmd("time")).pack(side="right", padx=(0, 16))
+        self.lbl_status = ttk.Label(hdr, text="", style="Pill.TLabel")
+        self.lbl_status.pack(side="right", padx=(0, 12))
 
         self.area = ScrollArea(outer)
         self.area.pack(fill="both", expand=True)
-        body = ttk.Frame(self.area.inner, padding=(0, 0, 10, 0))
+        body = ttk.Frame(self.area.inner, padding=(0, 0, 10, 4))
         body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1, uniform="col")
+        body.columnconfigure(1, weight=1, uniform="col")
+        left = ttk.Frame(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
-        # --- wskazniki poziomu z progiem bramki
-        self.lvl_card = tk.Frame(body, bd=0, highlightthickness=1)
-        self.lvl_card.pack(fill="x", pady=(0, 12))
-        self.meter = tk.Canvas(self.lvl_card, height=int(86 * s), highlightthickness=0, bd=0, cursor="sb_h_double_arrow")
-        self.meter.pack(fill="x", padx=14, pady=(12, 4))
-        vb = tk.Frame(self.lvl_card, bd=0)
-        vb.pack(fill="x", padx=14, pady=(4, 6))
-        self.viz_bar = vb
+        # --- urzadzenia
+        p = self._card(left, tr("Urządzenia"), tr("Wybór jest zapamiętywany – przy każdym uruchomieniu to samo urządzenie."))
+        p.pack(fill="x", pady=(0, 16))
+        self.cb_in = ttk.Combobox(p, state="readonly")
+        self._field(p, 2, tr("Wejście (konsola / AUX)"), self.cb_in)
+        self.cb_out = ttk.Combobox(p, state="readonly")
+        self._field(p, 4, tr("Odsłuch (gdzie ma grać)"), self.cb_out)
+        self.cb_lat = ttk.Combobox(p, state="readonly", values=[tr(k) for k in LATENCY_MODES], width=16)
+        ttk.Label(p, text=tr("Opóźnienie bufora"), style="Field.TLabel").grid(row=6, column=0, sticky="w", pady=(6, 3))
+        self.cb_lat.grid(row=7, column=0, sticky="w")
+        for cb in (self.cb_in, self.cb_out, self.cb_lat):
+            cb.bind("<<ComboboxSelected>>", lambda e: self._devices_changed())
+        chk = ttk.Frame(p, style="Inner.TFrame")
+        chk.grid(row=8, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.var_all = tk.BooleanVar(value=self.cfg.get("show_all_apis", False))
+        ttk.Checkbutton(chk, text=tr("Pokaż wszystkie sterowniki"), variable=self.var_all,
+                        command=lambda: self.refresh_devices(select_saved=False)).pack(anchor="w")
+        self.var_auto = tk.BooleanVar(value=self.cfg.get("autostart", True))
+        ttk.Checkbutton(chk, text=tr("Startuj od razu po uruchomieniu programu"), variable=self.var_auto,
+                        command=self.schedule_save).pack(anchor="w")
+        row = ttk.Frame(p, style="Inner.TFrame")
+        row.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        self.btn_start = ttk.Button(row, text="", style="Accent.TButton", command=self.toggle)
+        self.btn_start.pack(side="left")
+        ttk.Button(row, text=tr("Odśwież listę"), command=lambda: self.refresh_devices(select_saved=False)).pack(
+            side="left", padx=10)
+
+        # --- odsluch i nagrywanie
+        p = self._card(left, tr("Odsłuch i nagrywanie"), tr("Głośność działa za filtrem – nie zmienia jego pracy."))
+        p.pack(fill="x", pady=(0, 16))
+        self.var_volume = tk.DoubleVar(value=100.0)
+        _, self._ref_vol = self._slider(p, 2, tr("Głośność odsłuchu"), self.var_volume, 0.0, 400.0,
+                                        lambda v: f"{round(v / 5) * 5:.0f}%",
+                                        lambda: (self._set_view("time"), self._on_volume()),
+                                        tr("100% = oryginalna głośność, 200% = dwa razy głośniej."))
+        pr = ttk.Frame(p, style="Inner.TFrame")
+        pr.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        self.btn_mute = ttk.Button(pr, image=self.img("vol"), text="", compound="left", style="Mute.TButton",
+                                   command=self.toggle_mute)
+        self.btn_mute.pack(side="left", padx=(0, 10))
+        for pct in (50, 100, 150, 200, 300):
+            ttk.Button(pr, text=f"{pct}%", style="Small.TButton",
+                       command=lambda v=pct: self.set_volume(v)).pack(side="left", padx=(0, 6))
+        self.var_hotkey = tk.BooleanVar(value=self.cfg.get("global_hotkey", True))
+        ttk.Checkbutton(p, text=tr("Wyciszaj skrótem Ctrl+Shift+M (działa też w grze)"), variable=self.var_hotkey,
+                        command=self._hotkey_toggled).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        r = ttk.Frame(p, style="Inner.TFrame")
+        r.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        self.btn_rec = ttk.Button(r, text="", command=self.toggle_rec)
+        self.btn_rec.pack(side="left")
+        ttk.Button(r, text=tr("Folder nagrań"), command=self.open_rec_dir).pack(side="left", padx=10)
+        self.lbl_rec = ttk.Label(p, text="", style="Hint.TLabel")
+        self.lbl_rec.grid(row=8, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        # --- brzmienie i kanaly
+        p = self._card(left, tr("Brzmienie i kanały"), tr("Korektor działa za bramką – nie zmienia jej pracy."))
+        p.pack(fill="both", expand=True)
+        for c in range(3):
+            p.columnconfigure(c, weight=1, uniform="eq")
+        self.var_bass = tk.DoubleVar(value=0.0)
+        self.var_mid = tk.DoubleVar(value=0.0)
+        self.var_treble = tk.DoubleVar(value=0.0)
+        fmt_eq = lambda v: f"{round(v):+.0f} dB" if round(v) else "0 dB"
+        self.eq_sliders = []
+        for c, (lbl, var) in enumerate(((tr("Bas"), self.var_bass), (tr("Środek"), self.var_mid),
+                                        (tr("Sopran"), self.var_treble))):
+            sc, _ = self._slider(p, 2, lbl, var, -12.0, 12.0, fmt_eq, self._cmd("freq"), col=c, span=1,
+                                 padx=(0 if c == 0 else 8, 0 if c == 2 else 8))
+            self.eq_sliders.append(sc)
+        er = ttk.Frame(p, style="Inner.TFrame")
+        er.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        ttk.Label(er, text=tr("Kanały"), style="Field.TLabel").pack(side="left", padx=(0, 8))
+        self.cb_ch = ttk.Combobox(er, state="readonly", values=[tr(x) for x in CH_LABELS], width=22)
+        self.cb_ch.pack(side="left")
+        ttk.Button(er, text=tr("Wyzeruj korektor"), style="Small.TButton", command=self.reset_eq).pack(side="right")
+        self.cb_ch.bind("<<ComboboxSelected>>", lambda e: self._cmd("time")())
+        h = ttk.Label(p, text=tr("Mono pomaga, gdy dźwięk z konsoli słychać tylko w jednym uchu."), style="Hint.TLabel",
+                      justify="left")
+        h.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        p.wrap.append(h)
+        chk = ttk.Frame(p, style="Inner.TFrame")
+        chk.grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.var_night = tk.BooleanVar(value=False)
+        ttk.Checkbutton(chk, text=tr("Tryb nocny (ciche głośniej, wybuchy ciszej)"), variable=self.var_night,
+                        command=self._cmd("time")).pack(anchor="w")
+        self.var_hp = tk.BooleanVar(value=False)
+        ttk.Checkbutton(chk, text=tr("Usuń dudnienie (poniżej 40 Hz)"), variable=self.var_hp,
+                        command=self._cmd("freq")).pack(anchor="w")
+
+        # --- bramka szumow
+        p = self._card(right, tr("Bramka szumów"),
+                       tr("Wycina dźwięk tylko w ciszy – nie rusza dźwięku gry. Bez nauki."))
+        p.pack(fill="x", pady=(0, 16))
+        gtop = ttk.Frame(p, style="Inner.TFrame")
+        gtop.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.var_gate_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(gtop, text=tr("Bramka włączona"), variable=self.var_gate_on,
+                        command=self._cmd("time")).pack(side="left")
+        self.lbl_gate = ttk.Label(gtop, text="", style="Card.TLabel")
+        self.lbl_gate.pack(side="right")
+        self.gmeter = tk.Canvas(p, height=int(30 * s), highlightthickness=0, bd=0, cursor="sb_h_double_arrow")
+        self.gmeter.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 2))
+        self.gmeter.bind("<Button-1>", self._gmeter_click)
+        self.gmeter.bind("<B1-Motion>", self._gmeter_click)
+        h = ttk.Label(p, text=tr("Pasek = poziom wejścia, linia = próg. Kliknij albo przeciągnij, żeby ustawić próg."),
+                      style="Hint.TLabel", justify="left")
+        h.grid(row=4, column=0, columnspan=3, sticky="w")
+        p.wrap.append(h)
+        arow = ttk.Frame(p, style="Inner.TFrame")
+        arow.grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.btn_gauto = ttk.Button(arow, text=tr("Ustaw próg automatycznie"), command=self.gate_auto)
+        self.btn_gauto.pack(side="left")
+        self.lbl_gauto = ttk.Label(arow, text=tr("(2 s ciszy w konsoli)"), style="Hint.TLabel")
+        self.lbl_gauto.pack(side="left", padx=10)
+        self.var_gfollow = tk.BooleanVar(value=False)
+        ttk.Checkbutton(p, text=tr("Próg sam podąża za szumem (np. po zmianie głośności konsoli)"),
+                        variable=self.var_gfollow, command=self._follow_toggled).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.var_gthr = tk.DoubleVar(value=-45.0)
+        self.var_gmargin = tk.DoubleVar(value=8.0)
+        self.var_grange = tk.DoubleVar(value=GATE_FULL)
+        self.var_ghold = tk.DoubleVar(value=150.0)
+        self.var_grel = tk.DoubleVar(value=80.0)
+        self.sc_thr, self._ref_thr = self._slider(
+            p, 7, tr("Próg"), self.var_gthr, THR_MIN, THR_MAX, lambda v: f"{round(v):.0f} dB", self._cmd("time"))
+        self.margin_box = ttk.Frame(p, style="Inner.TFrame")
+        self.margin_box.grid(row=10, column=0, columnspan=3, sticky="ew")
+        self.margin_box.columnconfigure(0, weight=1)
+        self.sc_margin, _ = self._slider(self.margin_box, 0, tr("Zapas nad szumem"), self.var_gmargin, 6.0, 20.0,
+                                         lambda v: f"{round(v):.0f} dB", self._cmd("time"))
+        self.sc_range, _ = self._slider(p, 11, tr("Wyciszenie"), self.var_grange, 6.0, GATE_FULL,
+                                        lambda v: tr("całkowite") if v >= GATE_FULL - 0.5 else f"{v:.0f} dB",
+                                        self._cmd("time"))
+        self.sc_hold, _ = self._slider(p, 13, tr("Przytrzymanie"), self.var_ghold, 0.0, 1000.0,
+                                       lambda v: f"{round(v / 10) * 10:.0f} ms", self._cmd("time"))
+        self.sc_rel, _ = self._slider(p, 15, tr("Zamykanie"), self.var_grel, 10.0, 1000.0,
+                                      lambda v: f"{round(v / 10) * 10:.0f} ms", self._cmd("time"))
+
+        # --- usuwanie pisku
+        p = self._card(right, tr("Usuwanie pisku"),
+                       tr("Wycisz grę i kliknij „Wykryj pisk” – program sam znajdzie piski i je wytnie."))
+        p.pack(fill="x", pady=(0, 16))
+        self.var_notch = tk.BooleanVar(value=True)
+        ttk.Checkbutton(p, text=tr("Wycinaj piski"), variable=self.var_notch,
+                        command=self._cmd("freq")).grid(row=2, column=0, columnspan=3, sticky="w")
+        self.chips = ttk.Frame(p, style="Inner.TFrame")
+        self.chips.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        wr = ttk.Frame(p, style="Inner.TFrame")
+        wr.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.btn_whine = ttk.Button(wr, text=tr("Wykryj pisk"), style="Accent.TButton", command=self.detect_whine)
+        self.btn_whine.pack(side="left")
+        self.btn_wclear = ttk.Button(wr, text=tr("Wyczyść"), command=self.clear_whine)
+        self.btn_wclear.pack(side="left", padx=10)
+        self.lbl_whine = ttk.Label(wr, text="", style="Hint.TLabel", justify="left", wraplength=int(250 * s))
+        self.lbl_whine.pack(side="left", padx=(4, 0))
+
+        # --- podglad
+        p = self._card(right, tr("Podgląd"))
+        p.pack(fill="both", expand=True)
+        self.meter = tk.Canvas(p, height=int(48 * s), highlightthickness=0, bd=0)
+        self.meter.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        vb = ttk.Frame(p, style="Inner.TFrame")
+        vb.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 6))
         self.var_view = tk.StringVar(value="time")
         for val, text in (("time", tr("W czasie")), ("freq", tr("Częstotliwości"))):
             ttk.Radiobutton(vb, text=text, value=val, variable=self.var_view, style="SegS.Toolbutton",
                             command=lambda: setattr(self, "_viz_cache", None)).pack(side="left", padx=(0, 4))
-        self.legend = []
+        self.legend_dots = []
         for key, text in (("out", tr("po filtrach")), ("in", tr("przed"))):
-            l = tk.Label(vb, text=text, font=F_TINY, bd=0)
-            l.pack(side="right", padx=(4, 0))
-            d = tk.Label(vb, text="●", font=F_SMALL, bd=0)
-            d.pack(side="right", padx=(10, 0))
-            self.legend.append((d, l, key))
-        self.viz = tk.Canvas(self.lvl_card, height=int(128 * s), highlightthickness=0, bd=0)
-        self.viz.pack(fill="x", padx=14, pady=(0, 12))
+            ttk.Label(vb, text=text, style="Hint.TLabel").pack(side="right", padx=(4, 0))
+            d = tk.Label(vb, text="●", font=F_BODY, bd=0)
+            d.pack(side="right", padx=(12, 0))
+            self.legend_dots.append((d, key))
+        self.viz = tk.Canvas(p, height=int(104 * s), highlightthickness=1, bd=0)
+        self.viz.grid(row=4, column=0, columnspan=3, sticky="ew")
         self._viz_cache = None
         self._spec_db = None
-        self.meter.bind("<Button-1>", self._meter_press)
-        self.meter.bind("<B1-Motion>", self._meter_drag)
-        self.meter.bind("<ButtonRelease-1>", lambda e: setattr(self, "_drag_thr", False))
-
-        # --- urzadzenia i glosnosc
-        p = self._card(body)
-        ttk.Label(p, text=tr("Wejście (konsola / AUX)"), image=self.img("input"), compound="left",
-                  style="Field.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        self.cb_in = ttk.Combobox(p, state="readonly")
-        self.cb_in.grid(row=1, column=0, columnspan=3, sticky="ew")
-        ttk.Label(p, text=tr("Odsłuch na"), image=self.img("output"), compound="left",
-                  style="Field.TLabel").grid(row=2, column=0, columnspan=3, sticky="w", pady=(14, 6))
-        self.cb_out = ttk.Combobox(p, state="readonly")
-        self.cb_out.grid(row=3, column=0, columnspan=3, sticky="ew")
-        for cb in (self.cb_in, self.cb_out):
-            cb.bind("<<ComboboxSelected>>", lambda e: self._devices_changed())
-        vh = ttk.Frame(p, style="Inner.TFrame")
-        vh.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(16, 6))
-        ttk.Label(vh, text=tr("Głośność"), style="Field.TLabel").pack(side="left")
-        self.lbl_vol = ttk.Label(vh, text="100%", style="Value.TLabel")
-        self.lbl_vol.pack(side="right")
-        vr = ttk.Frame(p, style="Inner.TFrame")
-        vr.grid(row=5, column=0, columnspan=3, sticky="ew")
-        self.btn_mute = ttk.Button(vr, image=self.img("vol"), style="Mute.TButton", command=self.toggle_mute)
-        self.btn_mute.pack(side="left", padx=(0, 12))
-        self.var_volume = tk.DoubleVar(value=100.0)
-        ttk.Scale(vr, from_=0.0, to=400.0, variable=self.var_volume, orient="horizontal",
-                  command=lambda _=None: (self._set_view("time"), self._on_volume())).pack(side="left", fill="x", expand=True)
-        self.lbl_mute_tip = ttk.Label(p, text="", style="Hint.TLabel")
-        self.lbl_mute_tip.grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
-
-        # --- filtry
-        p = self._card(body)
-        self.var_gate_on = tk.BooleanVar(value=True)
-        self._switch_row(p, 0, "gate", tr("Bramka szumów"), tr("Wycisza szum, gdy w grze jest cicho"),
-                         self.var_gate_on, self._cmd("time"))
-        self.var_gthr = tk.DoubleVar(value=-45.0)
-        self.var_ghold = tk.DoubleVar(value=150.0)
-        self.var_grel = tk.DoubleVar(value=80.0)
-        self.var_grange = tk.DoubleVar(value=GATE_FULL)
-        self.sc_thr, self._ref_thr = self._slider(p, 1, tr("Próg"), self.var_gthr, THR_MIN, THR_MAX,
-                                                  lambda v: f"{round(v):.0f} dB", self._cmd("time"))
-        ar = ttk.Frame(p, style="Inner.TFrame")
-        ar.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        self.btn_gauto = ttk.Button(ar, text=tr("Ustaw automatycznie"), command=self.gate_auto)
-        self.btn_gauto.pack(side="left")
-        self.btn_adv = ttk.Button(ar, text="", style="Link.TButton", command=self._toggle_adv)
-        self.btn_adv.pack(side="right")
-        self.lbl_gate_msg = ttk.Label(p, text=tr("Za wysoki próg ucina ciche dźwięki gry – wtedy przesuń w lewo."),
-                                      style="Hint.TLabel", wraplength=int(380 * s), justify="left")
-        self.lbl_gate_msg.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        self.adv = ttk.Frame(p, style="Inner.TFrame")
-        self.adv.grid(row=5, column=0, columnspan=3, sticky="ew")
-        self.adv.columnconfigure(0, weight=1)
-        self.sc_hold, _ = self._slider(self.adv, 0, tr("Przytrzymanie"), self.var_ghold, 0.0, 1000.0,
-                                       lambda v: f"{round(v / 10) * 10:.0f} ms", self._cmd("time"))
-        self.sc_rel, _ = self._slider(self.adv, 2, tr("Zamykanie"), self.var_grel, 10.0, 1000.0,
-                                      lambda v: f"{round(v / 10) * 10:.0f} ms", self._cmd("time"))
-        self.sc_range, _ = self._slider(self.adv, 4, tr("Wyciszenie"), self.var_grange, 6.0, GATE_FULL,
-                                        lambda v: tr("całkowite") if v >= GATE_FULL - 0.5 else f"−{v:.0f} dB",
-                                        self._cmd("time"))
-        self._show_adv(self._adv_open)
-
-        self._sep(p, 6)
-        self.var_notch = tk.BooleanVar(value=True)
-        self._switch_row(p, 7, "whine", tr("Usuwanie pisku"), tr("Wycina stałe tony z nagrywarki"),
-                         self.var_notch, self._cmd("freq"))
-        self.chips = ttk.Frame(p, style="Inner.TFrame")
-        self.chips.grid(row=8, column=0, columnspan=3, sticky="w", pady=(12, 0))
-        wr = ttk.Frame(p, style="Inner.TFrame")
-        wr.grid(row=9, column=0, columnspan=3, sticky="w", pady=(12, 0))
-        self.btn_whine = ttk.Button(wr, text=tr("Wykryj pisk"), command=self.detect_whine)
-        self.btn_whine.pack(side="left")
-        self.btn_wclear = ttk.Button(wr, text=tr("Wyczyść"), command=self.clear_whine)
-        self.btn_wclear.pack(side="left", padx=(10, 0))
-        self.lbl_whine = ttk.Label(p, text="", style="Hint.TLabel", wraplength=int(380 * s), justify="left")
-        self.lbl_whine.grid(row=10, column=0, columnspan=3, sticky="w", pady=(8, 0))
-
-        self._sep(p, 11)
-        self.var_night = tk.BooleanVar(value=False)
-        self._switch_row(p, 12, "moon", tr("Tryb nocny"), tr("Ciche głośniej, wybuchy ciszej"),
-                         self.var_night, self._cmd("time"))
-        self._sep(p, 13)
-        self.var_hp = tk.BooleanVar(value=False)
-        self._switch_row(p, 14, "rumble", tr("Usuń dudnienie"), tr("Wycina buczenie poniżej 40 Hz"),
-                         self.var_hp, self._cmd("freq"))
-
-        # --- start / nagrywanie
-        f = ttk.Frame(body)
-        f.pack(fill="x", pady=(0, 4))
-        self.btn_start = ttk.Button(f, text="", style="Accent.TButton", command=self.toggle)
-        self.btn_start.pack(side="left")
-        self.btn_rec = ttk.Button(f, text="", command=self.toggle_rec)
-        self.btn_rec.pack(side="left", padx=(10, 0))
-        ttk.Button(f, text=tr("Folder nagrań"), command=self.open_rec_dir).pack(side="left", padx=(10, 0))
-        self.lbl_info = ttk.Label(body, text="", style="Foot.TLabel")
-        self.lbl_info.pack(anchor="w", pady=(8, 0))
-        ttk.Label(body, text=tr("M – wycisz / włącz dźwięk"), style="Foot.TLabel").pack(anchor="w", pady=(2, 16))
         self._sync_buttons()
 
-    # ------------------------------------------------------------------ okno ustawien
+    # ------------------------------------------------------------------ okno Wyglad
     def open_settings(self):
         if self._settings is not None:
             self._settings.win.deiconify()
@@ -1378,23 +1622,34 @@ class App:
     def _load_params_from_cfg(self):
         c = self.cfg.get("params", {})
         ver = self.cfg.get("params_version", 0)
+        self.var_enabled.set(c.get("enabled", True) if ver >= 2 else True)
         self.var_gate_on.set(c.get("gate_on", True))
         # od 1.2 prog liczony jest ze szczytu sygnalu (jak w Odsluchu Xbox) - stare progi RMS nie pasuja
         self.var_gthr.set(max(THR_MIN, min(THR_MAX, c.get("gate_thr", -45.0) if ver >= 2 else -45.0)))
         self.var_ghold.set(c.get("gate_hold", 150.0) if ver >= 2 else 150.0)
         self.var_grel.set(c.get("gate_release", 80.0) if ver >= 2 else 80.0)
         self.var_grange.set(c.get("gate_range", GATE_FULL) if ver >= 2 else GATE_FULL)
+        self.var_gfollow.set(c.get("gate_auto", False))
+        self.var_gmargin.set(max(6.0, c.get("gate_margin", 8.0)))
         self.var_notch.set(c.get("notch_on", True))
         self.var_night.set(c.get("night", False))
         self.var_hp.set(c.get("highpass", False) if ver >= 2 else False)
+        self.var_bass.set(c.get("eq_bass", 0.0))
+        self.var_mid.set(c.get("eq_mid", 0.0))
+        self.var_treble.set(c.get("eq_treble", 0.0))
+        mode = c.get("ch_mode", "stereo")
+        self.cb_ch.current(CH_MODES.index(mode) if mode in CH_MODES else 0)
         self.engine.set_param("notches", [float(f) for f in c.get("notches", [])][:6])
         vol = c.get("volume_pct", 100.0)
         if vol < 5:                 # 0% zapisane przez przypadek = "nic nie gra" - wracamy do 100%
             vol = 100.0
         self.var_volume.set(max(0.0, min(400.0, vol)))
+        lat = self.cfg.get("latency", "Normalne")
+        self.cb_lat.current(list(LATENCY_MODES).index(lat) if lat in LATENCY_MODES else 1)
         for f in self._refreshers:
             f()
         self._render_chips()
+        self._follow_toggled(save=False)
         self.apply_params(save=False)
         self._on_volume(save=False)
 
@@ -1412,24 +1667,58 @@ class App:
 
     def apply_params(self, save=True):
         e = self.engine
+        e.set_param("enabled", bool(self.var_enabled.get()))
         e.set_param("gate_on", bool(self.var_gate_on.get()))
-        e.set_param("gate_thr", float(round(self.var_gthr.get())))
+        e.set_param("gate_auto", bool(self.var_gfollow.get()))
+        e.set_param("gate_margin", float(round(self.var_gmargin.get())))
+        if not self.var_gfollow.get():
+            e.set_param("gate_thr", float(round(self.var_gthr.get())))
+        else:
+            e.params["gate_thr"] = float(round(self.var_gthr.get()))
         e.set_param("gate_hold", float(round(self.var_ghold.get() / 10) * 10))
         e.set_param("gate_release", float(round(self.var_grel.get() / 10) * 10))
         e.set_param("gate_range", float(round(self.var_grange.get())))
         e.set_param("notch_on", bool(self.var_notch.get()))
         e.set_param("night", bool(self.var_night.get()))
         e.set_param("highpass", bool(self.var_hp.get()))
+        i = self.cb_ch.current()
+        e.set_param("ch_mode", CH_MODES[i] if 0 <= i < len(CH_MODES) else "stereo")
+        e.set_param("eq_bass", float(round(self.var_bass.get())))
+        e.set_param("eq_mid", float(round(self.var_mid.get())))
+        e.set_param("eq_treble", float(round(self.var_treble.get())))
         on = bool(self.var_gate_on.get())
-        for w in (self.sc_thr, self.sc_hold, self.sc_rel, self.sc_range, self.btn_gauto):
+        follow = bool(self.var_gfollow.get())
+        for w in (self.sc_range, self.sc_hold, self.sc_rel, self.sc_margin):
             w.state(["!disabled"] if on else ["disabled"])
+        self.sc_thr.state(["!disabled"] if (on and not follow) else ["disabled"])
+        self.btn_gauto.state(["!disabled"] if (on and not follow and not self._gate_measuring) else ["disabled"])
         if save:
             self.schedule_save()
+
+    def _follow_toggled(self, save=True):
+        if self.var_gfollow.get():
+            self.margin_box.grid()
+        else:
+            self.margin_box.grid_remove()
+        if save:
+            self._cmd("time")()
+
+    def reset_eq(self):
+        for v in (self.var_bass, self.var_mid, self.var_treble):
+            v.set(0.0)
+        for f in self._refreshers:
+            f()
+        self._cmd("freq")()
+
+    def set_volume(self, pct):
+        self.var_volume.set(pct)
+        self._ref_vol()
+        self._set_view("time")
+        self._on_volume()
 
     def _on_volume(self, save=True):
         v = float(round(self.var_volume.get() / 5) * 5)
         self.engine.set_param("volume_pct", v)
-        self.lbl_vol.configure(text=f"{v:.0f}%")
         if save:
             self.schedule_save()
         self._set_status()
@@ -1445,16 +1734,18 @@ class App:
             return
         self.toggle_mute()
 
-    def _toggle_adv(self):
-        self._adv_open = not self._adv_open
-        self._show_adv(self._adv_open)
-
-    def _show_adv(self, show):
-        if show:
-            self.adv.grid()
+    def _hotkey_toggled(self, save=True):
+        if self.var_hotkey.get():
+            self.hotkey.start()
+            self.root.after(400, self._hotkey_check)
         else:
-            self.adv.grid_remove()
-        self.btn_adv.configure(text=("▾  " + tr("Mniej ustawień")) if show else ("▸  " + tr("Więcej ustawień")))
+            self.hotkey.stop()
+        if save:
+            self.schedule_save()
+
+    def _hotkey_check(self):
+        if self.var_hotkey.get() and self.hotkey.ok is False:
+            self.set_text(self.lbl_rec, tr("Skrót Ctrl+Shift+M jest zajęty przez inny program."), "warning")
 
     def schedule_save(self):
         if self._save_job:
@@ -1468,7 +1759,8 @@ class App:
         self.cfg["params_version"] = 2
         self.cfg["autostart"] = bool(self.var_auto.get())
         self.cfg["show_all_apis"] = bool(self.var_all.get())
-        self.cfg["latency"] = self.latency_key
+        self.cfg["latency"] = self._lat_key()
+        self.cfg["global_hotkey"] = bool(self.var_hotkey.get())
         self.cfg["theme_mode"] = self.theme_mode
         self.cfg["lang"] = self.lang_mode
         self.cfg["accent"] = self.accent
@@ -1476,38 +1768,33 @@ class App:
             self.cfg.pop(k, None)
         save_config(self.cfg)
 
+    def _lat_key(self):
+        i = self.cb_lat.current()
+        keys = list(LATENCY_MODES)
+        return keys[i] if 0 <= i < len(keys) else "Normalne"
+
     # ------------------------------------------------------------------ bramka
-    def _meter_geom(self):
-        s = self.scale
-        w = max(40, self.meter.winfo_width())
-        return 22 * s, w - 4 * s
+    def _gmeter_x2db(self, x):
+        w = max(10, self.gmeter.winfo_width())
+        return float(round(max(THR_MIN, min(THR_MAX, METER_MIN + (0 - METER_MIN) * x / w))))
 
-    def _x2db(self, x):
-        x0, x1 = self._meter_geom()
-        db = METER_MIN + (x - x0) / max(1, x1 - x0) * (0 - METER_MIN)
-        return float(round(max(THR_MIN, min(THR_MAX, db))))
-
-    def _meter_press(self, e):
-        self._drag_thr = True
-        self._meter_drag(e)
-
-    def _meter_drag(self, e):
-        if not self.var_gate_on.get():
+    def _gmeter_click(self, e):
+        if not self.var_gate_on.get() or self.var_gfollow.get():
             return
-        self._set_view("time")
-        self.var_gthr.set(self._x2db(e.x))
+        self.var_gthr.set(self._gmeter_x2db(e.x))
         self._ref_thr()
-        self.apply_params()
+        self._cmd("time")()
 
     def gate_auto(self):
         ch = self.engine.chain
         if not self.engine.running or ch is None:
-            self.set_text(self.lbl_gate_msg, tr("Najpierw musi działać dźwięk z konsoli (Start)."), "warning")
+            messagebox.showinfo(APP_NAME, tr("Najpierw kliknij Start."))
             return
         ch.start_measure(2.0)
         self._gate_measuring = True
         self.btn_gauto.state(["disabled"])
-        self.set_text(self.lbl_gate_msg, tr("Mierzę… zachowaj ciszę w grze"), "warning")
+        self._set_view("time")
+        self.set_text(self.lbl_gauto, tr("Mierzę szum… zostaw konsolę w ciszy"), "warning")
 
     # ------------------------------------------------------------------ pisk
     def _render_chips(self):
@@ -1517,22 +1804,16 @@ class App:
         if not freqs:
             ttk.Label(self.chips, text=tr("Brak wyciętych częstotliwości"), style="Hint.TLabel").grid(row=0, column=0)
             self.btn_wclear.state(["disabled"])
-            if not self._whine_measuring:
-                self.set_text(self.lbl_whine, tr("Wycisz grę (np. pauza w menu bez muzyki) i kliknij „Wykryj pisk”."),
-                              "muted")
         else:
             for i, f in enumerate(freqs):
                 ttk.Label(self.chips, text=fmt_hz(f), style="Chip.TLabel").grid(
-                    row=i // 4, column=i % 4, padx=(0, 6), pady=(0, 6), sticky="w")
+                    row=i // 6, column=i % 6, padx=(0, 6), pady=(0, 6), sticky="w")
             self.btn_wclear.state(["!disabled"])
-            if not self._whine_measuring and self.lbl_whine.cget("text") == tr(
-                    "Wycisz grę (np. pauza w menu bez muzyki) i kliknij „Wykryj pisk”."):
-                self.set_text(self.lbl_whine, "", "muted")
 
     def detect_whine(self):
         ch = self.engine.chain
         if not self.engine.running or ch is None:
-            self.set_text(self.lbl_whine, tr("Najpierw musi działać dźwięk z konsoli (Start)."), "warning")
+            messagebox.showinfo(APP_NAME, tr("Najpierw kliknij Start."))
             return
         self._set_view("freq")
         ch.start_capture(WHINE_SECONDS)
@@ -1640,7 +1921,8 @@ class App:
             except Exception:
                 i = ins[0][0] if ins else None
             if saved_in and select_saved:
-                self.note(tr("Nie znaleziono zapamiętanego wejścia: {}").format(saved_in["name"]), "warning")
+                self.set_text(self.lbl_status, tr("Nie znaleziono zapamiętanego wejścia: {}").format(saved_in["name"]),
+                              "warning")
         if i is not None:
             self.cb_in.current([x for x, _ in ins].index(i))
 
@@ -1656,11 +1938,6 @@ class App:
                     o = None
             idxs = [x for x, _ in outs]
             self.cb_out.current(idxs.index(o) + 1 if o in idxs else (1 if outs else 0))
-        self._update_sub()
-
-    def _update_sub(self):
-        name = self.cb_in.get().split("   [")[0] if self.cb_in.get() else tr("Brak wejścia")
-        self.lbl_sub.configure(text=name if len(name) <= 26 else name[:25].rstrip() + "…")
 
     def _sel_in(self):
         c = self.cb_in.current()
@@ -1678,15 +1955,10 @@ class App:
         self.schedule_save()
 
     def _devices_changed(self):
-        self.engine.latency_blocks = LATENCY_MODES.get(self.latency_key, 3.0)
+        self.engine.latency_blocks = LATENCY_MODES.get(self._lat_key(), 3.0)
         self._remember_devices()
-        self._update_sub()
         if self.engine.running:
             self.start()
-
-    def set_latency(self, key):
-        self.latency_key = key
-        self._devices_changed()
 
     # ------------------------------------------------------------------ start/stop
     def toggle(self):
@@ -1701,23 +1973,22 @@ class App:
             if not auto:
                 messagebox.showwarning(APP_NAME, tr("Wybierz urządzenie wejściowe (konsolę)."))
             return
-        self.engine.latency_blocks = LATENCY_MODES.get(self.latency_key, 3.0)
+        self.engine.latency_blocks = LATENCY_MODES.get(self._lat_key(), 3.0)
         try:
             self.engine.start(i, o)
         except Exception as ex:
             self.engine.stop()
             self._want_running = auto and self._want_running
             self._sync_buttons()
-            self._set_status(error=True)
-            self.note(tr("Błąd uruchomienia: {}").format(ex), "danger")
+            self.set_text(self.lbl_status, tr("Błąd uruchomienia: {}").format(ex), "danger")
             if not auto:
-                messagebox.showerror(APP_NAME, tr("Nie udało się uruchomić audio:\n\n{}\n\nW Ustawieniach zaznacz „Pokaż wszystkie sterowniki” i wybierz to samo urządzenie z innym sterownikiem.").format(ex))
+                messagebox.showerror(APP_NAME, tr("Nie udało się uruchomić audio:\n\n{}\n\nSpróbuj zaznaczyć „Pokaż wszystkie sterowniki” i wybrać to samo urządzenie z innym sterownikiem.").format(ex))
             return
         self._want_running = True
         self._gate_measuring = self._whine_measuring = False
-        self.btn_gauto.state(["!disabled"] if self.var_gate_on.get() else ["disabled"])
         self.btn_whine.state(["!disabled"])
         self.btn_whine.configure(text=tr("Wykryj pisk"))
+        self.apply_params(save=False)
         self._remember_devices()
         self._sync_buttons()
         self._set_status()
@@ -1727,7 +1998,6 @@ class App:
         self.engine.stop()
         self._sync_buttons()
         self._set_status()
-        self.set_text(self.lbl_info, "", "muted")
 
     def _sync_buttons(self):
         e = self.engine
@@ -1736,46 +2006,34 @@ class App:
         else:
             self.btn_start.configure(text="▶  " + tr("Start"), style="Accent.TButton")
         if e.recorder is not None:
-            self.btn_rec.configure(text="■  " + tr("Zatrzymaj nagrywanie"), style="Danger.TButton")
+            self.btn_rec.configure(text=tr("■  Zatrzymaj nagrywanie"), style="Danger.TButton")
         else:
-            self.btn_rec.configure(text="●  " + tr("Nagrywaj"), style="TButton")
+            self.btn_rec.configure(text=tr("●  Nagrywaj do WAV"), style="TButton")
         m = e.muted
-        self.btn_mute.configure(image=self.img("mute_on" if m else "vol"), style="MuteOn.TButton" if m else "Mute.TButton")
-        self.set_text(self.lbl_mute_tip, tr("Włącz dźwięk (M)") if m else tr("Wycisz (M)"), "danger" if m else "muted")
+        self.btn_mute.configure(image=self.img("mute_on" if m else "vol"),
+                                text=("  " + tr("Wyciszone")) if m else ("  " + tr("Wycisz")),
+                                style="MuteOn.TButton" if m else "Mute.TButton")
 
     # ------------------------------------------------------------------ status
-    def _set_status(self, error=False):
+    def _set_status(self):
         e = self.engine
-        if error or (e.running and e.error):
-            self._pill = ("● " + tr("Błąd"), "danger")
-        elif not e.running:
-            self._pill = ("● " + tr("Zatrzymane"), "muted")
-        elif e.muted or e.params["volume_pct"] <= 0:
-            self._pill = ("● " + tr("Wyciszony"), "warning")
+        if not e.running:
+            self.set_text(self.lbl_status, tr("●  Zatrzymane"), "muted")
+            return
+        if e.muted or e.params["volume_pct"] <= 0:
+            st, role = tr("●  Wyciszone"), "warning"
         else:
-            self._pill = ("● " + tr("Na żywo"), "success")
-        self._style_pill()
-
-    def _style_pill(self):
-        T = self.T
-        text, role = getattr(self, "_pill", ("", "muted"))
-        col = T[role]
-        c, s = self.pill, self.scale
-        import tkinter.font as tkfont
-        tw = tkfont.Font(font=F_PILL).measure(text.upper())
-        h = int(28 * s)
-        w = tw + int(28 * s)
-        c.configure(width=w, height=h, bg=T["bg"])
-        c.delete("all")
-        r = h / 2
-        pts = [r, 0, w - r, 0, w, 0, w, r, w, h - r, w, h, w - r, h, r, h, 0, h, 0, h - r, 0, r, 0, 0]
-        c.create_polygon(pts, smooth=True, fill=_mix(T["bg"], col, 0.16), outline=_mix(T["bg"], col, 0.5))
-        c.create_text(w / 2, h / 2, text=text.upper(), fill=col, font=F_PILL)
-
-    def note(self, text, role):
-        """Komunikat w linii pod przyciskami - widoczny przez 6 s, potem wraca informacja o pracy."""
-        self._note_until = time.time() + 6
-        self.set_text(self.lbl_info, text, role)
+            st, role = tr("●  Działa"), "success"
+        st += f"  •  {e.sr} Hz  •  {tr('opóźnienie')} ~{e.latency_ms():.0f} ms"
+        if e.underruns:
+            st += f"  •  {tr('przerwy')}: {e.underruns}"
+        if e.recorder is not None:
+            st += f"  •  REC {e.recorder.frames / max(1, e.sr):.0f} s"
+        if e.error:
+            st += f"  •  {tr('błąd')}: {e.error}"
+            role = "danger"
+        if self.lbl_status.cget("text") != st or self._roles.get(self.lbl_status) != role:
+            self.set_text(self.lbl_status, st, role)
 
     # ------------------------------------------------------------------ nagrywanie
     def toggle_rec(self):
@@ -1783,13 +2041,14 @@ class App:
             rec = self.engine.stop_recording()
             self._sync_buttons()
             if rec:
-                self.note(tr("Zapisano: {}").format(os.path.basename(rec.path)), "success")
+                self.set_text(self.lbl_rec, tr("Zapisano: {}").format(os.path.basename(rec.path)), "success")
             return
         if not self.engine.running:
-            self.note(tr("Najpierw musi działać dźwięk z konsoli (Start)."), "warning")
+            messagebox.showinfo(APP_NAME, tr("Najpierw kliknij Start."))
             return
-        self.engine.start_recording()
+        path = self.engine.start_recording()
         self._sync_buttons()
+        self.set_text(self.lbl_rec, tr("Nagrywanie: {}").format(os.path.basename(path)), "danger")
 
     def open_rec_dir(self):
         os.makedirs(REC_DIR, exist_ok=True)
@@ -1805,17 +2064,22 @@ class App:
     def _tick(self):
         e = self.engine
         ch = e.chain if e.running else None
-        if ch is not None:
-            pk = ch.peak_ch.copy()
-            ch.peak_ch[:] = 0
-        else:
-            pk = np.zeros(2)
-        for k in range(2):
-            db = 20 * np.log10(pk[k]) if pk[k] > 1e-7 else -140.0
-            lvl = max(0.0, min(1.0, (db - METER_MIN) / -METER_MIN))
-            self._meter[k] = max(lvl, self._meter[k] - 0.02)
-        self._draw_meter()
+        pin, pout = (e.peak_in, e.peak_out) if ch is not None else (0.0, 0.0)
+        e.peak_in = e.peak_out = 0.0
+        for k, p in enumerate((pin, pout)):
+            db = 20 * np.log10(p) if p > 1e-6 else -90.0
+            self._meter[k] = max(db, self._meter[k] - 1.5)
+        self._draw_meters()
+        self._draw_gmeter()
         self._draw_viz()
+
+        # globalny skrot wyciszenia
+        hp = self.hotkey.pressed
+        if hp != self._hk_seen:
+            n = hp - self._hk_seen
+            self._hk_seen = hp
+            if n % 2:
+                self.toggle_mute()
 
         now = time.time()
         if self.theme_mode == "system" and now - self._last_sys_check > 2:
@@ -1824,90 +2088,83 @@ class App:
                 self.set_theme()
 
         if ch is not None:
+            if self.var_gfollow.get() and abs(ch.gate_thr - self.var_gthr.get()) >= 0.5:
+                self.var_gthr.set(round(ch.gate_thr))
+                self._ref_thr()
+                e.params["gate_thr"] = float(round(ch.gate_thr))
             if self._gate_measuring:
                 thr = ch.measure_result()
                 if thr is not None:
                     self._gate_measuring = False
-                    self.btn_gauto.state(["!disabled"])
                     self.var_gthr.set(thr)
                     self._ref_thr()
                     self.apply_params()
-                    self.set_text(self.lbl_gate_msg, tr("Próg ustawiony na {} dB").format(f"{thr:.0f}"), "success")
+                    self.set_text(self.lbl_gauto, tr("Próg ustawiony: {} dB").format(f"{thr:.0f}"), "success")
             if self._whine_measuring:
                 data = ch.capture_result()
                 if data is not None:
                     self._finish_whine(data)
-            info = f"{e.sr} Hz  •  {tr('opóźnienie')} ~{e.latency_ms():.0f} ms"
-            if e.underruns:
-                info += f"  •  {tr('przerwy')}: {e.underruns}"
-            role = "muted"
-            if e.recorder is not None:
-                info += f"  •  REC {e.recorder.frames / max(1, e.sr):.0f} s"
-                role = "danger"
-            if e.error:
-                info += f"  •  {tr('błąd')}: {e.error}"
-                role = "danger"
-            if now >= self._note_until:
-                self.set_text(self.lbl_info, info, role)
-            if int(now * 2) % 2 == 0:
+            if int(now * 4) % 2 == 0:
                 self._set_status()
 
         # auto-wznowienie po odlaczeniu urzadzenia
         if self._want_running and now - self._last_health > 3:
             self._last_health = now
             if not e.healthy():
-                self.note(tr("Urządzenie się rozłączyło – wznawiam…"), "warning")
+                self.set_text(self.lbl_status, tr("Urządzenie się rozłączyło – próbuję wznowić…"), "warning")
                 e.stop()
                 self.refresh_devices(select_saved=True)
                 self.start(auto=True)
                 self._want_running = True
 
-    def _draw_meter(self):
-        T, c, s = self.T, self.meter, self.scale
-        w = max(40, c.winfo_width())
+    def _draw_meters(self):
+        T = self.T
+        c = self.meter
+        w = max(10, c.winfo_width())
         c.delete("all")
-        x0, x1 = self._meter_geom()
+        s = self.scale
+        for k, (name, db) in enumerate(((tr("WEJ"), self._meter[0]), (tr("WYJ"), self._meter[1]))):
+            y = (4 + k * 22) * s
+            c.create_text(0, y + 8 * s, text=name, fill=T["muted"], anchor="w", font=F_SMALL)
+            x0, x1 = 44 * s, w - 64 * s
+            c.create_rectangle(x0, y + 3 * s, x1, y + 13 * s, fill=T["surface2"], outline="")
+            frac = (min(0.0, db) + 60) / 60
+            if frac > 0:
+                col = T["success"] if db < -12 else (T["warning"] if db < -3 else T["danger"])
+                c.create_rectangle(x0, y + 3 * s, x0 + (x1 - x0) * frac, y + 13 * s, fill=col, outline="")
+            c.create_text(w, y + 8 * s, text=f"{db:.0f} dB" if db > -89 else "—", fill=T["text"],
+                          anchor="e", font=F_SMALL)
+
+    def _draw_gmeter(self):
+        T, c, s = self.T, self.gmeter, self.scale
         e = self.engine
         ch = e.chain if e.running else None
-        gate_on = bool(self.var_gate_on.get())
-        is_open = ch.gate_is_open if ch is not None else True
-        bar = T["success"] if (is_open or not gate_on) else T["meter_off"]
-        bh = 8 * s
-        for k, name in enumerate(("L", "P" if LANG == "pl" else "R")):
-            y = 6 * s + k * 18 * s
-            c.create_text(0, y + bh / 2, text=name, fill=T["muted"], anchor="w", font=F_PILL)
-            c.create_rectangle(x0, y, x1, y + bh, fill=T["track"], outline="")
-            lvl = self._meter[k]
-            if lvl > 0:
-                c.create_rectangle(x0, y, x0 + (x1 - x0) * lvl, y + bh, fill=bar, outline="")
-        # skala
-        ys = 6 * s + 2 * 18 * s + 2 * s
-        for db in (-80, -60, -40, -20, 0):
-            x = x0 + (db - METER_MIN) / -METER_MIN * (x1 - x0)
-            c.create_text(x, ys, text=(f"{db} dB" if db == 0 else str(db)), fill=T["muted"], font=F_TINY,
-                          anchor="ne" if db == 0 else ("nw" if db == -80 else "n"))
-        # prog bramki
-        if gate_on:
-            thr = self.var_gthr.get()
-            x = x0 + (thr - METER_MIN) / -METER_MIN * (x1 - x0)
-            top, bot = 1 * s, 6 * s + 18 * s + bh + 3 * s
-            col = T["text"]
-            c.create_line(x, top + 4 * s, x, bot, fill=col, width=max(2, int(2 * s)))
-            c.create_polygon(x - 5 * s, top, x + 5 * s, top, x, top + 6 * s, fill=col, outline="")
-        # stan bramki
-        yb = ys + 16 * s
+        w, h = max(10, c.winfo_width()), max(10, c.winfo_height())
+        lvl = ch.lvl_db if ch is not None else -90.0
+        self._glvl = max(lvl, self._glvl - 2.0)
+        c.delete("all")
+        y0, y1 = 4 * s, h - 4 * s
+        c.create_rectangle(0, y0, w, y1, fill=T["surface2"], outline="")
+        frac = (max(METER_MIN, min(0.0, self._glvl)) - METER_MIN) / -METER_MIN
+        on = bool(self.var_gate_on.get()) and bool(self.var_enabled.get())
+        is_open = (ch is not None and ch.gate_is_open) if on else True
+        col = T["success"] if is_open else T["muted"]
+        if frac > 0:
+            c.create_rectangle(0, y0, w * frac, y1, fill=col, outline="")
+        thr = self.var_gthr.get()
+        x = (thr - METER_MIN) / -METER_MIN * w
+        c.create_line(x, 0, x, h, fill=T["accent_text"], width=max(2, int(2 * s)))
+        c.create_polygon(x - 5 * s, 0, x + 5 * s, 0, x, 6 * s, fill=T["accent_text"], outline="")
         if not e.running:
-            txt, col = tr("Odsłuch zatrzymany"), T["muted"]
-        elif not gate_on:
-            txt, col = tr("Bramka wyłączona"), T["muted"]
+            txt, role = tr("bramka czeka na Start"), "muted"
+        elif not on:
+            txt, role = tr("bramka wyłączona"), "muted"
         elif is_open:
-            txt, col = "●  " + tr("Bramka: otwarta – gra"), T["success"]
+            txt, role = tr("●  otwarta – gra"), "success"
         else:
-            txt, col = "●  " + tr("Bramka: zamknięta – cisza"), T["muted"]
-        c.create_text(0, yb, text=txt, fill=col, anchor="nw", font=F_PILL)
-        if gate_on:
-            c.create_text(w, yb, text=tr("Przeciągnij linię, aby ustawić próg"), fill=T["muted"], anchor="ne",
-                          font=F_TINY)
+            txt, role = tr("●  zamknięta – cisza"), "muted"
+        if self.lbl_gate.cget("text") != txt or self._roles.get(self.lbl_gate) != role:
+            self.set_text(self.lbl_gate, txt, role)
 
     # ------------------------------------------------------------------ podglad przed / po
     def _draw_viz(self):
@@ -1930,7 +2187,7 @@ class App:
         Y = lambda db: top + (min(0.0, max(lo, db)) / lo) * (bot - top)
         for db in (-20, -40, -60):
             c.create_line(0, Y(db), w, Y(db), fill=T["grid"])
-            c.create_text(w - 2, Y(db) - 1, text=f"{db}", fill=T["muted"], font=F_TINY, anchor="se")
+            c.create_text(4, Y(db) - 1, text=f"{db} dB", fill=T["grid_text"], font=F_TINY, anchor="sw")
         data = np.array(self.engine.hist, dtype=np.float64) if self.engine.hist else np.zeros((0, 2))
         cols = max(10, int(w / (2 * s)))
         per = max(1, 1200 // cols)
@@ -1946,13 +2203,13 @@ class App:
             c.create_polygon(poly, fill=T["viz_fill"], outline="")
             if k > 1:
                 c.create_line(*[v for xy in zip(xs, yi) for v in xy], fill=T["viz_in"], width=max(1, int(1.2 * s)))
-                c.create_line(*[v for xy in zip(xs, yo) for v in xy], fill=T["accent_text2"], width=max(2, int(2 * s)))
-        if self.var_gate_on.get():
+                c.create_line(*[v for xy in zip(xs, yo) for v in xy], fill=T["accent_line"], width=max(2, int(2 * s)))
+        if self.var_gate_on.get() and self.var_enabled.get():
             y = Y(self.var_gthr.get())
             c.create_line(0, y, w, y, fill=T["text"], dash=(6, 4), width=max(1, int(s)))
-            c.create_text(4, y - 2, text=tr("próg {} dB").format(f"{self.var_gthr.get():.0f}"), fill=T["text"],
-                          font=F_TINY, anchor="sw")
-        c.create_text(4, bot, text=tr("ostatnie 6 s"), fill=T["muted"], font=F_TINY, anchor="sw")
+            c.create_text(w - 4, y - 2, text=tr("próg {} dB").format(f"{self.var_gthr.get():.0f}"), fill=T["text"],
+                          font=F_TINY, anchor="se")
+        c.create_text(w - 4, bot, text=tr("ostatnie 6 s"), fill=T["grid_text"], font=F_TINY, anchor="se")
 
     def _draw_freq(self, c, T, s, w, h):
         e = self.engine
@@ -1976,29 +2233,28 @@ class App:
         lo, hi = -120.0, -10.0
         top, bot = 4 * s, h - 14 * s
         Y = lambda v: top + (hi - np.clip(v, lo, hi)) / (hi - lo) * (bot - top)
-        for f in (100, 1000, 10000):
+        X = lambda f: (np.log(f) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
+        for f in (50, 100, 200, 500, 1000, 2000, 5000, 10000):
             if f < fmax:
-                x = (np.log(f) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
-                c.create_line(x, top, x, bot, fill=T["grid"])
-                c.create_text(x + 3, h - 1, text=("1 kHz" if f == 1000 else ("10 kHz" if f == 10000 else "100 Hz")),
-                              fill=T["muted"], font=F_TINY, anchor="sw")
+                c.create_line(X(f), top, X(f), bot, fill=T["grid"])
+                c.create_text(X(f) + 3, h - 1, text=(f"{f // 1000}k" if f >= 1000 else str(f)),
+                              fill=T["grid_text"], font=F_TINY, anchor="sw")
         yi, yo = Y(self._spec_db[0]), Y(self._spec_db[1])
         poly = [xs[0], bot] + [v for xy in zip(xs, yo) for v in xy] + [xs[-1], bot]
         c.create_polygon(poly, fill=T["viz_fill"], outline="")
         c.create_line(*[v for xy in zip(xs, yi) for v in xy], fill=T["viz_in"], width=max(1, int(1.2 * s)))
-        c.create_line(*[v for xy in zip(xs, yo) for v in xy], fill=T["accent_text2"], width=max(2, int(1.6 * s)))
-        if self.var_notch.get():
+        c.create_line(*[v for xy in zip(xs, yo) for v in xy], fill=T["accent_line"], width=max(2, int(1.6 * s)))
+        if self.var_notch.get() and self.var_enabled.get():
             for f in e.params["notches"]:
                 if 30 < f < fmax:
-                    x = (np.log(f) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
-                    c.create_polygon(x - 4 * s, bot + 1, x + 4 * s, bot + 1, x, bot - 5 * s, fill=T["accent_text2"],
-                                     outline="")
-        if self.var_hp.get():
-            x = (np.log(40.0) - np.log(30.0)) / (np.log(fmax) - np.log(30.0)) * w
-            c.create_rectangle(0, top, x, bot, fill=T["grid"], outline="", stipple="gray50")
+                    c.create_polygon(X(f) - 4 * s, bot + 1, X(f) + 4 * s, bot + 1, X(f), bot - 5 * s,
+                                     fill=T["accent_line"], outline="")
+        if self.var_hp.get() and self.var_enabled.get():
+            c.create_rectangle(0, top, X(40.0), bot, fill=T["grid"], outline="", stipple="gray50")
 
     def on_close(self):
         self._want_running = False
+        self.hotkey.stop()
         self.engine.stop()
         if self._save_job:
             self.root.after_cancel(self._save_job)
@@ -2007,13 +2263,14 @@ class App:
 
 
 class SettingsWindow:
-    """Okno 'Ustawienia': wyglad (tryb, akcent), jezyk i opcje dzwieku."""
+    """Okno 'Wyglad': tryb jasny/ciemny/systemowy + kolor akcentu (tecza, podstawowe, wlasny) + jezyk."""
     def __init__(self, app):
         self.app = app
-        self.SW = int(30 * app.scale)    # srednica probki koloru
-        self.GAP = int(10 * app.scale)
+        self.SW = int(32 * app.scale)    # srednica probki koloru
+        self.GAP = int(12 * app.scale)
+        T = app.T
         self.win = w = tk.Toplevel(app.root)
-        w.title(f"{tr('Ustawienia')} – {APP_NAME}")
+        w.title(f"{tr('Wygląd')} – {APP_NAME}")
         w.transient(app.root)
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", self.close)
@@ -2023,62 +2280,47 @@ class SettingsWindow:
         card.pack(fill="both", expand=True, padx=16, pady=16)
         card.columnconfigure(0, weight=1)
 
-        ttk.Label(card, text=tr("Wygląd"), style="RowTitle.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(card, text=tr("Tryb"), style="Field.TLabel").grid(row=1, column=0, sticky="w", pady=(10, 4))
+        ttk.Label(card, text=tr("Tryb"), style="CardTitle.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(card, text=tr("Systemowy przełącza się razem z Windowsem."), style="Hint.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(2, 10))
         seg = ttk.Frame(card, style="Inner.TFrame")
         seg.grid(row=2, column=0, sticky="w")
         self.var_mode = tk.StringVar(value=app.theme_mode)
         for val, text in THEME_MODES:
             ttk.Radiobutton(seg, text=tr(text), value=val, variable=self.var_mode, style="Seg.Toolbutton",
-                            command=lambda: app.set_theme(mode=self.var_mode.get()), width=10).pack(
+                            command=lambda: app.set_theme(mode=self.var_mode.get()), width=11).pack(
                 side="left", padx=(0, 6))
 
-        ttk.Label(card, text=tr("Kolor akcentu"), style="Field.TLabel").grid(row=3, column=0, sticky="w", pady=(16, 0))
+        ttk.Label(card, text=tr("Kolor akcentu"), style="CardTitle.TLabel").grid(row=3, column=0, sticky="w", pady=(22, 0))
         self.lbl_sel = ttk.Label(card, text="", style="Hint.TLabel")
-        self.lbl_sel.grid(row=4, column=0, sticky="w", pady=(0, 6))
-        self.c_rain = self._swatches(card, 5, ACCENTS_RAINBOW)
+        self.lbl_sel.grid(row=4, column=0, sticky="w", pady=(2, 10))
+
+        ttk.Label(card, text=tr("Tęcza"), style="Field.TLabel").grid(row=5, column=0, sticky="w", pady=(0, 4))
+        self.c_rain = self._swatches(card, 6, ACCENTS_RAINBOW)
+        ttk.Label(card, text=tr("Podstawowe"), style="Field.TLabel").grid(row=7, column=0, sticky="w", pady=(14, 4))
         basic = ttk.Frame(card, style="Inner.TFrame")
-        basic.grid(row=6, column=0, sticky="w", pady=(8, 0))
+        basic.grid(row=8, column=0, sticky="w")
         self.c_basic = self._swatches(basic, None, ACCENTS_BASIC)
         self.c_basic.pack(side="left")
         ttk.Button(basic, text=tr("Własny kolor…"), command=self.pick_custom).pack(side="left", padx=(12, 0))
 
-        ttk.Label(card, text=tr("Język"), style="Field.TLabel").grid(row=7, column=0, sticky="w", pady=(16, 4))
+        ttk.Label(card, text=tr("Język"), style="CardTitle.TLabel").grid(row=9, column=0, sticky="w", pady=(22, 10))
         lseg = ttk.Frame(card, style="Inner.TFrame")
-        lseg.grid(row=8, column=0, sticky="w")
+        lseg.grid(row=10, column=0, sticky="w")
         self.var_lang = tk.StringVar(value=app.lang_mode)
         for val, text in (("pl", "Polski"), ("en", "English"), ("auto", tr("Jak w systemie"))):
-            ttk.Radiobutton(lseg, text=text, value=val, variable=self.var_lang, style="Seg.Toolbutton", width=10,
+            ttk.Radiobutton(lseg, text=text, value=val, variable=self.var_lang, style="Seg.Toolbutton", width=11,
                             command=lambda: app.root.after(10, lambda: app.set_language(self.var_lang.get()))).pack(
                 side="left", padx=(0, 6))
 
-        ttk.Separator(card, orient="horizontal").grid(row=9, column=0, sticky="ew", pady=18)
-        ttk.Label(card, text=tr("Dźwięk"), style="RowTitle.TLabel").grid(row=10, column=0, sticky="w")
-        ttk.Label(card, text=tr("Opóźnienie bufora"), style="Field.TLabel").grid(row=11, column=0, sticky="w",
-                                                                                 pady=(10, 4))
-        keys = list(LATENCY_MODES)
-        self.cb_lat = ttk.Combobox(card, state="readonly", values=[tr(k) for k in keys], width=16)
-        self.cb_lat.current(keys.index(app.latency_key))
-        self.cb_lat.grid(row=12, column=0, sticky="w")
-        self.cb_lat.bind("<<ComboboxSelected>>", lambda e: app.set_latency(keys[self.cb_lat.current()]))
-        ttk.Checkbutton(card, text=tr("Pokaż wszystkie sterowniki"), variable=app.var_all, style="Set.TCheckbutton",
-                        command=lambda: (app.refresh_devices(select_saved=False), app.schedule_save())).grid(
-            row=13, column=0, sticky="w", pady=(12, 0))
-        ttk.Checkbutton(card, text=tr("Startuj od razu po uruchomieniu programu"), variable=app.var_auto,
-                        style="Set.TCheckbutton", command=app.schedule_save).grid(row=14, column=0, sticky="w")
-
         bottom = ttk.Frame(card, style="Inner.TFrame")
-        bottom.grid(row=15, column=0, sticky="e", pady=(20, 0))
+        bottom.grid(row=11, column=0, sticky="e", pady=(24, 0))
         ttk.Button(bottom, text=tr("Gotowe"), style="Accent.TButton", command=self.close).pack(side="right")
 
-        app._settings = self
         self.refresh()
-        app.apply_theme()
         w.update_idletasks()
-        x = app.root.winfo_rootx() + app.root.winfo_width() + 8
-        if x + w.winfo_reqwidth() > w.winfo_screenwidth():
-            x = max(0, app.root.winfo_rootx() - w.winfo_reqwidth() - 8)
-        y = app.root.winfo_rooty()
+        x = app.root.winfo_rootx() + app.root.winfo_width() - w.winfo_reqwidth() - 40
+        y = app.root.winfo_rooty() + 60
         w.geometry(f"+{max(0, x)}+{max(0, y)}")
         w.focus_force()
 
@@ -2145,7 +2387,7 @@ class SettingsWindow:
                 c.create_oval(x - 3, y - 3, x + self.SW + 3, y + self.SW + 3, outline=T["text"], width=2)
                 if col != "mono":
                     c.create_text(x + self.SW / 2, y + self.SW / 2, text="✓", fill=readable_on(col),
-                                  font=("Segoe UI Semibold", 11))
+                                  font=("Segoe UI Semibold", 12))
 
     def refresh(self):
         T = self.app.T
