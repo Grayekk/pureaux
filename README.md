@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest/download/PureAux.zip"><img src="https://img.shields.io/badge/%E2%AC%87%20Pobierz%20%C2%B7%20Download-PureAux.zip-5B6CFF?style=for-the-badge" alt="Pobierz / Download PureAux.zip"></a>
+  <a href="../../releases/latest/download/PureAux-Setup.exe"><img src="https://img.shields.io/badge/%E2%AC%87%20Pobierz%20%C2%B7%20Download-PureAux--Setup.exe-5B6CFF?style=for-the-badge" alt="Pobierz / Download PureAux-Setup.exe"></a>
 </p>
 
 <p align="center">
@@ -45,28 +45,31 @@ Pewnie słyszysz **syk, pisk i brzęczenie**. To pętla masy i zakłócenia z US
 - 💾 **Pamięta wszystko** – urządzenia, głośność i filtry wracają po każdym uruchomieniu
 - 🪶 **Lokalnie i prywatnie** – bez kont, bez internetu, bez telemetrii; darmowy i open source
 
-### 📥 Instalacja – jedna komenda
+### 📥 Instalacja
 
-Wklej w **cmd** albo **PowerShell** (bez uprawnień administratora):
+1. Pobierz **[PureAux-Setup.exe](../../releases/latest/download/PureAux-Setup.exe)**.
+2. Uruchom go i kliknij **Zainstaluj** – bez uprawnień administratora, skróty tworzą się same.
+
+Plik nie jest podpisany certyfikatem, więc Windows może pokazać „Nieznany wydawca” → **Więcej informacji → Uruchom mimo to**.
+
+**Aktualizacja:** pobierz i uruchom nowszy instalator (ustawienia zostają).
+**Odinstalowanie:** *Ustawienia Windows → Aplikacje → PureAux*.
+
+<details><summary>Inne sposoby: bez instalacji · jedna komenda · ze źródeł</summary>
+
+Bez instalacji: pobierz [**`PureAux.zip`**](../../releases/latest/download/PureAux.zip), wypakuj w stałe miejsce i uruchom `PureAux.exe`.
+
+Jedna komenda w **cmd** albo **PowerShell** (instalacja i aktualizacja):
 
 ```cmd
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/Grayekk/pureaux/main/install.ps1 | iex"
 ```
 
-Instaluje do `%LOCALAPPDATA%\Programs\PureAux`, dodaje skrót w menu Start i na pulpicie, uruchamia aplikację.
-Ponowne uruchomienie tej komendy = aktualizacja (ustawienia zostają).
-
-<details><summary>Odinstalowanie · instalacja ręczna · uruchomienie ze źródeł</summary>
-
-Odinstalowanie (aplikacja, skróty, ustawienia):
+Odinstalowanie komendą (aplikacja, skróty, ustawienia):
 
 ```cmd
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/Grayekk/pureaux/main/uninstall.ps1 | iex"
 ```
-
-Ręcznie: pobierz z [**Releases**](../../releases/latest) plik **`PureAux.zip`**, wypakuj w stałe miejsce i uruchom
-`PureAux.exe`. Plik nie jest podpisany certyfikatem – SmartScreen może pokazać „Nieznany wydawca” →
-**Więcej informacji → Uruchom mimo to**.
 
 Ze źródeł (Python 3.10+):
 
@@ -157,27 +160,31 @@ Then you probably hear **hiss, whine and buzzing** – a ground loop plus USB in
 - 💾 **Remembers everything** – devices, volume and filters come back every time you start
 - 🪶 **Local and private** – no accounts, no internet, no telemetry; free and open source
 
-### 📥 Install – one command
+### 📥 Install
 
-Paste into **cmd** or **PowerShell** (no admin rights needed):
+1. Download **[PureAux-Setup.exe](../../releases/latest/download/PureAux-Setup.exe)**.
+2. Run it and click **Install** – no admin rights needed, shortcuts are created for you.
+
+The file isn't code-signed, so Windows may say “Unknown publisher” → **More info → Run anyway**.
+
+**Update:** download and run the newer installer (your settings are kept).
+**Uninstall:** *Windows Settings → Apps → PureAux*.
+
+<details><summary>Other ways: portable · one command · from source</summary>
+
+Portable: download [**`PureAux.zip`**](../../releases/latest/download/PureAux.zip), extract it somewhere permanent and run `PureAux.exe`.
+
+One command in **cmd** or **PowerShell** (install and update):
 
 ```cmd
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/Grayekk/pureaux/main/install.ps1 | iex"
 ```
 
-Installs to `%LOCALAPPDATA%\Programs\PureAux`, adds Start menu and desktop shortcuts and launches the app.
-Run the same command again to update (your settings are kept).
-
-<details><summary>Uninstall · manual install · run from source</summary>
-
-Uninstall (app, shortcuts, settings):
+Uninstall with a command (app, shortcuts, settings):
 
 ```cmd
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/Grayekk/pureaux/main/uninstall.ps1 | iex"
 ```
-
-Manual: download **`PureAux.zip`** from [**Releases**](../../releases/latest), extract it somewhere permanent and run
-`PureAux.exe`. The file isn't code-signed – SmartScreen may say “Unknown publisher” → **More info → Run anyway**.
 
 From source (Python 3.10+):
 

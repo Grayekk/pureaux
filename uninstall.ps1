@@ -17,6 +17,8 @@ Remove-Item $dir -Recurse -Force
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'PureAux.lnk') -Force
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'PureAux.lnk') -Force
 Remove-Item (Join-Path $env:APPDATA 'PureAux') -Recurse -Force
+# wpis z listy aplikacji Windows (gdy instalowano przez PureAux-Setup.exe)
+if (-not $env:PUREAUX_DIR) { Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7C6B0F4-3E0B-4B0E-9C57-6D1F0A5E8C21}_is1' -Recurse -Force }
 
 Write-Host '  Gotowe / Done. Nagrania w Dokumentach zostaly / recordings in Documents were kept.' -ForegroundColor Cyan
 Write-Host ''
